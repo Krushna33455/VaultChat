@@ -1,0 +1,81 @@
+package com.vaultchat.app
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import com.vaultchat.app.core.notification.VaultChatNotifier
+import com.vaultchat.app.ui.navigation.VaultChatNavHost
+import com.vaultchat.app.ui.theme.VaultChatTheme
+
+class MainActivity : ComponentActivity() {
+
+    private var deepLinkChatId by mutableStateOf<String?>(null)
+    private var pendingInviteLink by mutableStateOf<String?>(null)
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> /* Notification channel vibration remains enabled by default */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        runCatching {
+            enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+            )
+        }
+        super.onCreate(savedInstanceState)
+        requestNotificationPermissionIfNeeded()
+        handleIntent(intent)
+
+        val container = (application as VaultChatApplication).container
+        setContent {
+            VaultChatTheme {
+                VaultChatNavHost(
+                    container = container,
+                    initialChatId = deepLinkChatId,
+                    incomingInviteLink = pendingInviteLink,
+                    onInviteLinkConsumed = { pendingInviteLink = null }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent == null) return
+        deepLinkChatId = intent.getStringExtra(VaultChatNotifier.EXTRA_CHAT_ID)
+        val uriString = intent.data?.toString()
+        if (!uriString.isNullOrBlank() && uriString.startsWith("vaultchat://invite#")) {
+            pendingInviteLink = uriString
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val granted = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+}

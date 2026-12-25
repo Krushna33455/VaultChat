@@ -1,0 +1,280 @@
+package com.vaultchat.app.ui.chat
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.vaultchat.app.core.media.EncryptedMediaStore
+import com.vaultchat.app.domain.model.EncryptionSessionInfo
+import com.vaultchat.app.domain.model.Message
+import com.vaultchat.app.domain.repository.ChatRepository
+import com.vaultchat.app.domain.repository.EncryptionRepository
+import com.vaultchat.app.domain.repository.UserRepository
+import com.vaultchat.app.domain.usecase.DeleteChatHistoryUseCase
+import com.vaultchat.app.domain.usecase.MarkChatReadUseCase
+import com.vaultchat.app.domain.usecase.ObserveMessagesUseCase
+import com.vaultchat.app.domain.usecase.SendMessageUseCase
+import com.vaultchat.app.domain.usecase.ToggleMuteChatUseCase
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class ChatViewModel(
+    private val chatId: String,
+    private val chatRepository: ChatRepository,
+    private val userRepository: UserRepository,
+    private val encryptionRepository: EncryptionRepository,
+    private val mediaStore: EncryptedMediaStore,
+    observeMessagesUseCase: ObserveMessagesUseCase,
+    private val sendMessageUseCase: SendMessageUseCase,
+    private val markChatReadUseCase: MarkChatReadUseCase,
+    private val toggleMuteChatUseCase: ToggleMuteChatUseCase,
+    private val deleteChatHistoryUseCase: DeleteChatHistoryUseCase
+) : ViewModel() {
+
+    private val inputText = MutableStateFlow("")
+    private val isRecordingVoice = MutableStateFlow(false)
+    private val recordingElapsedMs = MutableStateFlow(0L)
+    private val isAttachmentSheetVisible = MutableStateFlow(false)
+    private val sessionInfo = MutableStateFlow<EncryptionSessionInfo?>(null)
+    private val isSecuritySheetVisible = MutableStateFlow(false)
+    private val inspectedMessage = MutableStateFlow<Message?>(null)
+    private val fullscreenImageBytes = MutableStateFlow<ByteArray?>(null)
+    private val snackbarMessage = MutableStateFlow<String?>(null)
+
+    private var typingStopJob: Job? = null
+    private var recordingTimerJob: Job? = null
+
+    private data class ChatOverlays(
+        val input: String,
+        val recording: Boolean,
+        val elapsed: Long,
+        val attachmentSheet: Boolean,
+        val security: EncryptionSessionInfo?,
+        val securityVisible: Boolean,
+        val inspected: Message?,
+        val fullscreen: ByteArray?,
+        val snackbar: String?
+    )
+
+    private val overlays = combine(
+        combine(inputText, isRecordingVoice, recordingElapsedMs, isAttachmentSheetVisible) { i, r, e, a ->
+            arrayOf<Any?>(i, r, e, a)
+        },
+        combine(sessionInfo, isSecuritySheetVisible, inspectedMessage, fullscreenImageBytes, snackbarMessage) { s, sv, m, img, sn ->
+            arrayOf<Any?>(s, sv, m, img, sn)
+        }
+    ) { a, b ->
+        ChatOverlays(
+            input = a[0] as String,
+            recording = a[1] as Boolean,
+            elapsed = a[2] as Long,
+            attachmentSheet = a[3] as Boolean,
+            security = b[0] as EncryptionSessionInfo?,
+            securityVisible = b[1] as Boolean,
+            inspected = b[2] as Message?,
+            fullscreen = b[3] as ByteArray?,
+            snackbar = b[4] as String?
+        )
+    }
+
+    val uiState: StateFlow<ChatUiState> = combine(
+        chatRepository.observeChat(chatId),
+        observeMessagesUseCase(chatId),
+        overlays
+    ) { chat, messages, ov ->
+        ChatUiState(
+            chat = chat,
+            messages = messages,
+            inputText = ov.input,
+            isRecordingVoice = ov.recording,
+            recordingElapsedMs = ov.elapsed,
+            isAttachmentSheetVisible = ov.attachmentSheet,
+            sessionInfo = ov.security,
+            isSecuritySheetVisible = ov.securityVisible,
+            inspectedMessage = ov.inspected,
+            fullscreenImageBytes = ov.fullscreen,
+            snackbarMessage = ov.snackbar
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = ChatUiState()
+    )
+
+    init {
+        viewModelScope.launch {
+            chatRepository.ensureInitialized()
+            markChatReadUseCase(chatId)
+        }
+    }
+
+    fun onInputChanged(value: String) {
+        inputText.value = value
+        typingStopJob?.cancel()
+        viewModelScope.launch {
+            chatRepository.sendTypingIndicator(chatId, value.isNotBlank())
+        }
+        if (value.isNotBlank()) {
+            typingStopJob = viewModelScope.launch {
+                delay(2_000)
+                chatRepository.sendTypingIndicator(chatId, false)
+            }
+        }
+    }
+
+    fun onSendText() {
+        val text = inputText.value.trim()
+        if (text.isEmpty()) return
+        inputText.value = ""
+        viewModelScope.launch {
+            chatRepository.sendTypingIndicator(chatId, false)
+            runCatching {
+                sendMessageUseCase.sendText(chatId, text)
+            }.onFailure {
+                snackbarMessage.value = "Encryption/send failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onSendImage(imageBytes: ByteArray, mimeType: String = "image/jpeg", caption: String = "") {
+        isAttachmentSheetVisible.value = false
+        viewModelScope.launch {
+            runCatching {
+                sendMessageUseCase.sendImage(chatId, imageBytes, mimeType, caption)
+                snackbarMessage.value = "Encrypted photo sent"
+            }.onFailure {
+                snackbarMessage.value = "Failed to send image: ${it.message}"
+            }
+        }
+    }
+
+    fun onStartVoiceRecording() {
+        isRecordingVoice.value = true
+        recordingElapsedMs.value = 0L
+        recordingTimerJob?.cancel()
+        recordingTimerJob = viewModelScope.launch {
+            while (isRecordingVoice.value) {
+                delay(100)
+                recordingElapsedMs.value += 100L
+            }
+        }
+    }
+
+    fun onCancelVoiceRecording() {
+        isRecordingVoice.value = false
+        recordingTimerJob?.cancel()
+        recordingElapsedMs.value = 0L
+    }
+
+    fun onSendVoiceNote(audioBytes: ByteArray, durationMs: Long, waveformSamples: List<Float>) {
+        isRecordingVoice.value = false
+        recordingTimerJob?.cancel()
+        recordingElapsedMs.value = 0L
+        viewModelScope.launch {
+            runCatching {
+                sendMessageUseCase.sendVoiceNote(
+                    chatId = chatId,
+                    audioBytes = audioBytes,
+                    durationMs = durationMs,
+                    waveformSamples = waveformSamples
+                )
+            }.onFailure {
+                snackbarMessage.value = "Failed to send voice note: ${it.message}"
+            }
+        }
+    }
+
+    fun onShowAttachmentSheet(visible: Boolean) {
+        isAttachmentSheetVisible.value = visible
+    }
+
+    fun onOpenSecuritySheet() {
+        val currentChat = uiState.value.chat ?: return
+        viewModelScope.launch {
+            sessionInfo.value = encryptionRepository.getSessionInfo(
+                chatId = chatId,
+                peerUserId = currentChat.peerUser.id,
+                peerName = currentChat.peerUser.displayName
+            )
+            isSecuritySheetVisible.value = true
+        }
+    }
+
+    fun onDismissSecuritySheet() {
+        isSecuritySheetVisible.value = false
+    }
+
+    fun onToggleVerified(verified: Boolean) {
+        val peerId = uiState.value.chat?.peerUser?.id ?: return
+        viewModelScope.launch {
+            userRepository.setUserVerified(peerId, verified)
+            sessionInfo.value = sessionInfo.value?.copy(isVerified = verified)
+            snackbarMessage.value = if (verified) {
+                "Safety number marked as verified"
+            } else {
+                "Safety number marked as unverified"
+            }
+        }
+    }
+
+    fun onInspectMessage(message: Message?) {
+        inspectedMessage.value = message
+    }
+
+    fun onToggleMute() {
+        val currentChat = uiState.value.chat ?: return
+        viewModelScope.launch {
+            val next = !currentChat.isMuted
+            toggleMuteChatUseCase(chatId, next)
+            snackbarMessage.value = if (next) {
+                "Notifications muted"
+            } else {
+                "Notifications & vibration unmuted"
+            }
+        }
+    }
+
+    fun getInviteLink(): String? = chatRepository.getInviteLinkForChat(chatId)
+
+    fun onClearChat() {
+        viewModelScope.launch {
+            deleteChatHistoryUseCase(chatId)
+            snackbarMessage.value = "Chat history cleared"
+        }
+    }
+
+    fun onOpenFullscreenImage(mediaFileName: String) {
+        viewModelScope.launch {
+            fullscreenImageBytes.value = mediaStore.readDecryptedMedia(mediaFileName)
+        }
+    }
+
+    fun onCloseFullscreenImage() {
+        fullscreenImageBytes.value = null
+    }
+
+    fun loadDecryptedMedia(fileName: String?): ByteArray? {
+        if (fileName == null) return null
+        return mediaStore.readDecryptedMedia(fileName)
+    }
+
+    fun onMarkReadIfVisible() {
+        viewModelScope.launch {
+            markChatReadUseCase(chatId)
+        }
+    }
+
+    fun onSnackbarDismissed() {
+        snackbarMessage.value = null
+    }
+
+    override fun onCleared() {
+        typingStopJob?.cancel()
+        recordingTimerJob?.cancel()
+        super.onCleared()
+    }
+}

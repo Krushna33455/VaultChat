@@ -1,0 +1,203 @@
+package com.vaultchat.app.core.notification
+
+import android.Manifest
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
+import androidx.core.app.RemoteInput
+import androidx.core.content.ContextCompat
+import com.vaultchat.app.MainActivity
+import com.vaultchat.app.R
+
+interface MessageAlertNotifier {
+    fun notifyIncomingMessage(
+        chatId: String,
+        senderName: String,
+        previewText: String,
+        timestamp: Long,
+        unreadCount: Int,
+        isMuted: Boolean
+    )
+
+    fun cancelChatNotification(chatId: String)
+}
+
+/**
+ * Posts WhatsApp-style private MessagingStyle notifications with Mark Read / Quick Reply
+ * actions and triggers system-level vibration alerts by default (even when the screen is off).
+ */
+class VaultChatNotifier(
+    private val context: Context
+) : MessageAlertNotifier {
+
+    companion object {
+        const val EXTRA_CHAT_ID = "extra_chat_id"
+        const val EXTRA_REPLY_KEY = "extra_reply_text"
+        const val ACTION_MARK_READ = "com.vaultchat.app.ACTION_MARK_READ"
+        const val ACTION_QUICK_REPLY = "com.vaultchat.app.ACTION_QUICK_REPLY"
+    }
+
+    override fun notifyIncomingMessage(
+        chatId: String,
+        senderName: String,
+        previewText: String,
+        timestamp: Long,
+        unreadCount: Int,
+        isMuted: Boolean
+    ) {
+        if (isMuted) return
+
+        // Ensure channel exists with vibration enabled by default
+        NotificationChannels.createAll(context)
+
+        // Trigger explicit device vibration so screen-off / pocket alerts always fire
+        triggerVibrationAlert()
+
+        val hasPostPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        if (!hasPostPermission) return
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            context,
+            chatId.hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val markReadIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_MARK_READ
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val markReadPendingIntent = PendingIntent.getBroadcast(
+            context,
+            ("read_$chatId").hashCode(),
+            markReadIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val remoteInput = RemoteInput.Builder(EXTRA_REPLY_KEY)
+            .setLabel("Reply (End-to-end encrypted)")
+            .build()
+        val replyIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_QUICK_REPLY
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val replyPendingIntent = PendingIntent.getBroadcast(
+            context,
+            ("reply_$chatId").hashCode(),
+            replyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+
+        val senderPerson = Person.Builder().setName(senderName).build()
+        val messagingStyle = NotificationCompat.MessagingStyle(
+            Person.Builder().setName("You").build()
+        )
+            .addMessage(previewText, timestamp, senderPerson)
+
+        // Public version hides decrypted content on lock screen for privacy
+        val publicNotification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_MESSAGES_ID)
+            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setContentTitle("VaultChat")
+            .setContentText("New encrypted message")
+            .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
+            .build()
+
+        val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_MESSAGES_ID)
+            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
+            .setStyle(messagingStyle)
+            .setContentTitle(senderName)
+            .setContentText(previewText)
+            .setNumber(unreadCount)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
+            .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
+            .setVibrate(NotificationChannels.DEFAULT_VIBRATION_PATTERN)
+            .setDefaults(NotificationCompat.DEFAULT_LIGHTS)
+            .setAutoCancel(true)
+            .setContentIntent(openPendingIntent)
+            .addAction(0, "Mark as read", markReadPendingIntent)
+            .addAction(
+                NotificationCompat.Action.Builder(
+                    0,
+                    "Reply",
+                    replyPendingIntent
+                ).addRemoteInput(remoteInput).build()
+            )
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(chatId.hashCode(), notification)
+        }
+    }
+
+    override fun cancelChatNotification(chatId: String) {
+        NotificationManagerCompat.from(context).cancel(chatId.hashCode())
+    }
+
+    /**
+     * Vibrates using a brief wake-safe waveform so the user feels new messages even if
+     * the display is turned off.
+     */
+    private fun triggerVibrationAlert() {
+        runCatching {
+            val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val wakeLock = powerManager?.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "VaultChat:MessageVibration"
+            )
+            wakeLock?.acquire(1_000L)
+
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                manager?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+
+            if (vibrator?.hasVibrator() == true) {
+                val effect = VibrationEffect.createWaveform(
+                    NotificationChannels.DEFAULT_VIBRATION_PATTERN,
+                    intArrayOf(0, 220, 0, 255),
+                    -1
+                )
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    vibrator.vibrate(effect)
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(effect, attrs)
+                }
+            }
+            if (wakeLock?.isHeld == true) wakeLock.release()
+        }
+    }
+}

@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">VaultChat</string>
+    <string name="notification_channel_messages_name">Encrypted Messages</string>
+    <string name="notification_channel_messages_description">High-priority incoming VaultChat messages with vibration alerts enabled by default.</string>
+    <string name="notification_channel_security_name">Security &amp; Key Alerts</string>
+    <string name="notification_channel_security_description">Alerts when a contact safety number or encryption identity key changes.</string>
+    <string name="e2ee_banner">Messages are end-to-end encrypted with AES-256-GCM &amp; ECDH/RSA PFS. Tap to verify.</string>
+</resources>

@@ -1,0 +1,73 @@
+package com.vaultchat.app.domain.repository
+
+import com.vaultchat.app.data.remote.dto.EncryptedMessageEnvelopeDto
+import com.vaultchat.app.domain.model.Chat
+import com.vaultchat.app.domain.model.Message
+import com.vaultchat.app.domain.model.MessageStatus
+import kotlinx.coroutines.flow.Flow
+
+interface ChatRepository {
+    fun observeChats(): Flow<List<Chat>>
+    fun observeChat(chatId: String): Flow<Chat?>
+    fun observeMessages(chatId: String): Flow<List<Message>>
+
+    suspend fun getOrCreateChatWithUser(peerUserId: String): Chat
+
+    suspend fun sendTextMessage(chatId: String, text: String): Message
+    suspend fun sendImageMessage(
+        chatId: String,
+        imageBytes: ByteArray,
+        mimeType: String,
+        caption: String
+    ): Message
+    suspend fun sendVoiceNoteMessage(
+        chatId: String,
+        audioBytes: ByteArray,
+        durationMs: Long,
+        waveformSamples: List<Float>,
+        mimeType: String = "audio/mp4"
+    ): Message
+
+    suspend fun processIncomingEnvelope(
+        envelope: EncryptedMessageEnvelopeDto,
+        notifyUser: Boolean = true
+    ): Message
+
+    suspend fun updateMessageStatus(messageId: String, status: MessageStatus)
+    suspend fun markChatRead(chatId: String)
+    suspend fun sendTypingIndicator(chatId: String, isTyping: Boolean)
+    suspend fun updateDraft(chatId: String, draftText: String)
+
+    /**
+     * Context-menu "Archive" toggle.
+     */
+    suspend fun setChatArchived(chatId: String, archived: Boolean)
+
+    /**
+     * Context-menu "Mute" toggle (suppresses sound/vibration alerts for this chat).
+     */
+    suspend fun setChatMuted(chatId: String, muted: Boolean)
+
+    /**
+     * Context-menu "Delete Chat": immediately removes all local message history and encrypted
+     * attachment files for [chatId] from both the database and UI, while preserving the
+     * chat entry itself in the chat list.
+     */
+    suspend fun clearChatHistory(chatId: String)
+
+    /**
+     * Step 1 (User 1): Creates a new E2EE room and returns its shareable invite link.
+     */
+    suspend fun createInviteChat(yourName: String, chatTitle: String = ""): Pair<Chat, String>
+
+    /**
+     * Step 2 (User 2): Parses an invite link, completes ECDH key agreement, notifies User 1,
+     * and opens the live encrypted chat.
+     */
+    suspend fun joinInviteChat(rawInviteLink: String, yourName: String): Chat
+
+    fun getInviteLinkForChat(chatId: String): String?
+
+    suspend fun simulateIncomingEncryptedMessage(chatId: String? = null)
+    suspend fun ensureInitialized()
+}

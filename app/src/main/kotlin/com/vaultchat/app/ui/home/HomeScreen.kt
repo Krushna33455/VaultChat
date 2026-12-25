@@ -1,0 +1,773 @@
+package com.vaultchat.app.ui.home
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vaultchat.app.domain.model.Chat
+import com.vaultchat.app.domain.model.MessageType
+import com.vaultchat.app.domain.model.User
+import com.vaultchat.app.domain.repository.EncryptionRepository
+import com.vaultchat.app.ui.components.AvatarBadge
+import com.vaultchat.app.ui.components.ReceiptTicks
+import com.vaultchat.app.ui.theme.VaultChatThemeTokens
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(
+    viewModel: HomeViewModel,
+    incomingInviteLink: String? = null,
+    onInviteLinkConsumed: () -> Unit = {},
+    onOpenChat: (String) -> Unit
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val colors = VaultChatThemeTokens.colors
+    val snackbarHostState = remember { SnackbarHostState() }
+    var overflowExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(incomingInviteLink) {
+        if (!incomingInviteLink.isNullOrBlank()) {
+            viewModel.onOpenJoinInvite(incomingInviteLink)
+            onInviteLinkConsumed()
+        }
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        val message = state.snackbarMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        viewModel.onSnackbarDismissed()
+    }
+
+    Scaffold(
+        topBar = {
+            if (state.isSearchActive) {
+                SearchTopBar(
+                    query = state.searchQuery,
+                    onQueryChange = viewModel::onSearchQueryChange,
+                    onClose = { viewModel.onSearchToggle(false) }
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "VaultChat",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 22.sp,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "End-to-end encrypted",
+                                tint = colors.accentGreen,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { viewModel.onShowContactPicker(true) }) {
+                            Icon(
+                                imageVector = Icons.Outlined.CameraAlt,
+                                contentDescription = "New photo chat",
+                                tint = Color.White
+                            )
+                        }
+                        IconButton(onClick = { viewModel.onSearchToggle(true) }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = "Search chats",
+                                tint = Color.White
+                            )
+                        }
+                        Box {
+                            IconButton(onClick = { overflowExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "More options",
+                                    tint = Color.White
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = overflowExpanded,
+                                onDismissRequest = { overflowExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Create invite link (User 1)") },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        viewModel.onOpenCreateInvite()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Join via invite link (User 2)") },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        viewModel.onOpenJoinInvite()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("New encrypted chat") },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        viewModel.onShowContactPicker(true)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Simulate incoming push + vibration") },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        viewModel.onSimulateIncomingPush()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (state.selectedFilter == ChatFilter.ARCHIVED) {
+                                                "Show active chats"
+                                            } else {
+                                                "Archived (${state.archivedCount})"
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        viewModel.onFilterSelected(
+                                            if (state.selectedFilter == ChatFilter.ARCHIVED) {
+                                                ChatFilter.ALL
+                                            } else {
+                                                ChatFilter.ARCHIVED
+                                            }
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.topBarContainer)
+                )
+            }
+        },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = { viewModel.onOpenCreateInvite() },
+                containerColor = colors.accentGreen,
+                contentColor = Color.White,
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AddLink,
+                    contentDescription = "Create invite link"
+                )
+            }
+        },
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            // Direct 2-phone E2EE invite-link controls
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { viewModel.onOpenCreateInvite() },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.topBarContainer),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AddLink,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Create Invite", color = Color.White, fontSize = 13.sp)
+                }
+                OutlinedButton(
+                    onClick = { viewModel.onOpenJoinInvite() },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Link,
+                        contentDescription = null,
+                        tint = colors.topBarContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Join Link", color = colors.topBarContainer, fontSize = 13.sp)
+                }
+            }
+
+            // WhatsApp-style filter chip bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ChatFilterChip(
+                    label = "All",
+                    selected = state.selectedFilter == ChatFilter.ALL,
+                    onClick = { viewModel.onFilterSelected(ChatFilter.ALL) }
+                )
+                ChatFilterChip(
+                    label = "Unread",
+                    selected = state.selectedFilter == ChatFilter.UNREAD,
+                    onClick = { viewModel.onFilterSelected(ChatFilter.UNREAD) }
+                )
+                ChatFilterChip(
+                    label = if (state.archivedCount > 0) "Archived (${state.archivedCount})" else "Archived",
+                    selected = state.selectedFilter == ChatFilter.ARCHIVED,
+                    onClick = { viewModel.onFilterSelected(ChatFilter.ARCHIVED) }
+                )
+            }
+
+            if (state.isLoading) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = colors.topBarContainer)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = "Initializing ECDH P-256 & RSA-3072 keys...",
+                            fontSize = 13.sp,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 88.dp)
+                ) {
+                    if (state.selectedFilter == ChatFilter.ALL && state.archivedCount > 0 && state.searchQuery.isBlank()) {
+                        item(key = "archived_banner") {
+                            ArchivedBannerRow(
+                                count = state.archivedCount,
+                                onClick = { viewModel.onFilterSelected(ChatFilter.ARCHIVED) }
+                            )
+                        }
+                    }
+
+                    if (state.chats.isEmpty()) {
+                        item(key = "empty_state") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 64.dp, horizontal = 32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = when (state.selectedFilter) {
+                                        ChatFilter.ARCHIVED -> "No archived conversations."
+                                        ChatFilter.UNREAD -> "You're all caught up — no unread chats."
+                                        ChatFilter.ALL -> "No conversations match your search."
+                                    },
+                                    color = colors.textSecondary,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+                    } else {
+                        items(state.chats, key = { it.id }) { chat ->
+                            ChatListRow(
+                                chat = chat,
+                                isSelected = state.contextMenuChat?.id == chat.id,
+                                onClick = { onOpenChat(chat.id) },
+                                onLongClick = { viewModel.onChatLongPress(chat) }
+                            )
+                        }
+                    }
+
+                    item(key = "e2ee_footer") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp, horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Your personal messages are end-to-end encrypted",
+                                fontSize = 12.sp,
+                                color = colors.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state.contextMenuChat?.let { targetChat ->
+        ChatContextMenuSheet(
+            chat = targetChat,
+            onArchive = { viewModel.onToggleArchive(targetChat) },
+            onMute = { viewModel.onToggleMute(targetChat) },
+            onDeleteChat = { viewModel.onDeleteChat(targetChat) },
+            onDismiss = viewModel::onDismissContextMenu
+        )
+    }
+
+    if (state.isContactPickerVisible) {
+        ContactPickerSheet(
+            contacts = state.contacts,
+            onSelect = { user ->
+                viewModel.onStartChatWithUser(user.id) { chatId ->
+                    onOpenChat(chatId)
+                }
+            },
+            onDismiss = { viewModel.onShowContactPicker(false) }
+        )
+    }
+
+    if (state.isCreateInviteVisible) {
+        CreateInviteDialog(
+            generatedLink = state.generatedInviteLink,
+            generatedChatId = state.generatedInviteChatId,
+            onCreate = viewModel::onCreateInvite,
+            onOpenChat = onOpenChat,
+            onDismiss = viewModel::onDismissCreateInvite
+        )
+    }
+
+    if (state.isJoinInviteVisible) {
+        JoinInviteDialog(
+            initialLink = state.pendingInviteLinkInput,
+            errorMessage = state.inviteError,
+            onJoin = { link, yourName ->
+                viewModel.onJoinInvite(link, yourName, onOpenChat)
+            },
+            onDismiss = viewModel::onDismissJoinInvite
+        )
+    }
+}
+
+@Composable
+private fun SearchTopBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val colors = VaultChatThemeTokens.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.topBarContainer)
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onClose) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = "Close search",
+                tint = Color.White
+            )
+        }
+        TextField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = { Text("Search encrypted chats...", color = Color.White.copy(alpha = 0.7f)) },
+            singleLine = true,
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                cursorColor = Color.White,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent
+            ),
+            modifier = Modifier.weight(1f)
+        )
+        if (query.isNotEmpty()) {
+            IconButton(onClick = { onQueryChange("") }) {
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "Clear search",
+                    tint = Color.White
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = VaultChatThemeTokens.colors
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            )
+        },
+        shape = RoundedCornerShape(20.dp),
+        border = null,
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = colors.chipInactive,
+            selectedContainerColor = colors.chipActive,
+            labelColor = colors.textSecondary,
+            selectedLabelColor = colors.topBarContainer
+        )
+    )
+}
+
+@Composable
+private fun ArchivedBannerRow(count: Int, onClick: () -> Unit) {
+    val colors = VaultChatThemeTokens.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Archive,
+            contentDescription = "Archived chats",
+            tint = colors.topBarContainer,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(modifier = Modifier.width(22.dp))
+        Text(
+            text = "Archived",
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 15.sp,
+            color = colors.textPrimary,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = count.toString(),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.topBarContainer
+        )
+    }
+    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 74.dp))
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChatListRow(
+    chat: Chat,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val colors = VaultChatThemeTokens.colors
+    val rowBg = if (isSelected) colors.selectedRow else Color.Transparent
+
+    Column(modifier = Modifier.fillMaxWidth().background(rowBg)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AvatarBadge(
+                initials = chat.peerUser.initials,
+                colorHex = chat.peerUser.avatarColorHex,
+                size = 52.dp,
+                isOnline = chat.peerUser.isOnline
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = chat.peerUser.displayName,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = formatChatTimestamp(chat.lastMessageTimestamp),
+                        fontSize = 12.sp,
+                        color = if (chat.unreadCount > 0) colors.accentGreen else colors.textSecondary,
+                        fontWeight = if (chat.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(3.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (chat.peerUser.isTyping) {
+                        Text(
+                            text = "is typing...",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.accentGreen,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else if (!chat.hasMessages) {
+                        Text(
+                            text = "No messages yet",
+                            fontSize = 14.sp,
+                            fontStyle = FontStyle.Italic,
+                            color = colors.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        if (chat.lastMessageSenderId == EncryptionRepository.LOCAL_USER_ID &&
+                            chat.lastMessageStatus != null
+                        ) {
+                            ReceiptTicks(status = chat.lastMessageStatus, size = 16.dp)
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        if (chat.lastMessageType == MessageType.IMAGE) {
+                            Icon(
+                                imageVector = Icons.Outlined.PhotoCamera,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        } else if (chat.lastMessageType == MessageType.VOICE_NOTE) {
+                            Icon(
+                                imageVector = Icons.Outlined.Mic,
+                                contentDescription = null,
+                                tint = colors.accentGreen,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = chat.lastMessagePreview,
+                            fontSize = 14.sp,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    if (chat.isPinned) {
+                        Icon(
+                            imageVector = Icons.Outlined.PushPin,
+                            contentDescription = "Pinned",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    if (chat.isMuted) {
+                        Icon(
+                            imageVector = Icons.Outlined.NotificationsOff,
+                            contentDescription = "Muted",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    if (chat.unreadCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (chat.isMuted) colors.textSecondary else colors.accentGreen)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = chat.unreadCount.toString(),
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalDivider(
+            color = colors.divider,
+            thickness = 0.6.dp,
+            modifier = Modifier.padding(start = 82.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ContactPickerSheet(
+    contacts: List<User>,
+    onSelect: (User) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = VaultChatThemeTokens.colors
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                text = "Start Encrypted Chat",
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                color = colors.textPrimary,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+            )
+            HorizontalDivider(color = colors.divider)
+            contacts.forEach { user ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect(user) }
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AvatarBadge(
+                        initials = user.initials,
+                        colorHex = user.avatarColorHex,
+                        size = 44.dp,
+                        isOnline = user.isOnline
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = user.displayName,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = user.about,
+                            fontSize = 13.sp,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatChatTimestamp(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    val now = Calendar.getInstance()
+    val then = Calendar.getInstance().apply { timeInMillis = timestampMs }
+    return when {
+        now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR) ->
+            SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+        now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) - then.get(Calendar.DAY_OF_YEAR) == 1 ->
+            "Yesterday"
+        else ->
+            SimpleDateFormat("dd/MM/yy", Locale.getDefault()).format(Date(timestampMs))
+    }
+}

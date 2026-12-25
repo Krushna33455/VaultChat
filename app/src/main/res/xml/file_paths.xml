@@ -1,0 +1,4 @@
+<paths>
+    <cache-path name="camera_captures" path="captures/" />
+    <files-path name="media_temp" path="temp_media/" />
+</paths>

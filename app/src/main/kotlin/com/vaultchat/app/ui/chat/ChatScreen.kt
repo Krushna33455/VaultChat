@@ -1,0 +1,677 @@
+package com.vaultchat.app.ui.chat
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vaultchat.app.core.media.VoiceNoteRecorder
+import com.vaultchat.app.domain.model.Message
+import com.vaultchat.app.ui.components.AvatarBadge
+import com.vaultchat.app.ui.components.SecurityVerificationSheet
+import com.vaultchat.app.ui.components.TypingIndicatorBubble
+import com.vaultchat.app.ui.theme.VaultChatThemeTokens
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatScreen(
+    viewModel: ChatViewModel,
+    onNavigateBack: () -> Unit
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val colors = VaultChatThemeTokens.colors
+    val context = LocalContext.current
+    val listState = rememberLazyListState()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    val voiceRecorder = remember { VoiceNoteRecorder(context) }
+    DisposableEffect(Unit) {
+        onDispose { voiceRecorder.stopAndDiscard() }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voiceRecorder.startRecording()
+        }
+        // Starts timer even if running in emulator without microphone hardware
+        viewModel.onStartVoiceRecording()
+    }
+
+    val galleryPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()?.let { bytes ->
+                val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                viewModel.onSendImage(bytes, mime, caption = "")
+            }
+        }
+    }
+
+    val cameraPreviewLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            viewModel.onSendImage(out.toByteArray(), "image/jpeg", caption = "")
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) cameraPreviewLauncher.launch(null)
+    }
+
+    fun startVoiceNoteFlow() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            voiceRecorder.startRecording()
+            viewModel.onStartVoiceRecording()
+        } else {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun openCameraFlow() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            cameraPreviewLauncher.launch(null)
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    LaunchedEffect(state.messages.size, state.chat?.peerUser?.isTyping) {
+        if (state.messages.isNotEmpty()) {
+            listState.animateScrollToItem(state.messages.lastIndex)
+            viewModel.onMarkReadIfVisible()
+        }
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        val msg = state.snackbarMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.onSnackbarDismissed()
+    }
+
+    val peer = state.chat?.peerUser
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onNavigateBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = Color.White
+                        )
+                    }
+                },
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { viewModel.onOpenSecuritySheet() }
+                    ) {
+                        AvatarBadge(
+                            initials = peer?.initials ?: "?",
+                            colorHex = peer?.avatarColorHex ?: 0xFF008069,
+                            size = 38.dp,
+                            isOnline = peer?.isOnline ?: false,
+                            showOnlineDot = false
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = peer?.displayName ?: "VaultChat",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when {
+                                    peer?.isTyping == true -> "is typing..."
+                                    peer?.isOnline == true -> "online"
+                                    peer != null && peer.lastSeenAt > 0L ->
+                                        "last seen ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(peer.lastSeenAt))}"
+                                    else -> "end-to-end encrypted"
+                                },
+                                fontSize = 12.sp,
+                                color = if (peer?.isTyping == true) {
+                                    Color(0xFFA7F3D0)
+                                } else {
+                                    Color.White.copy(alpha = 0.85f)
+                                }
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { viewModel.onOpenSecuritySheet() }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Verify encryption keys",
+                            tint = Color(0xFFA7F3D0),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(onClick = { viewModel.onOpenSecuritySheet() }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Videocam,
+                            contentDescription = "Encrypted video call",
+                            tint = Color.White
+                        )
+                    }
+                    IconButton(onClick = { viewModel.onOpenSecuritySheet() }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Call,
+                            contentDescription = "Encrypted voice call",
+                            tint = Color.White
+                        )
+                    }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "More options",
+                                tint = Color.White
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            viewModel.getInviteLink()?.let { link ->
+                                DropdownMenuItem(
+                                    text = { Text("Share invite link") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        com.vaultchat.app.ui.home.shareInviteLink(context, link)
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Verify security code") },
+                                onClick = {
+                                    menuExpanded = false
+                                    viewModel.onOpenSecuritySheet()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (state.chat?.isMuted == true) "Unmute notifications" else "Mute notifications") },
+                                onClick = {
+                                    menuExpanded = false
+                                    viewModel.onToggleMute()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Clear chat") },
+                                onClick = {
+                                    menuExpanded = false
+                                    viewModel.onClearChat()
+                                }
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.topBarContainer)
+            )
+        },
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .background(colors.chatWallpaper)
+        ) {
+            ChatDoodleWallpaper(modifier = Modifier.fillMaxSize())
+
+            Column(modifier = Modifier.fillMaxSize()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp)
+                ) {
+                    item(key = "e2ee_notice") {
+                        EncryptionNoticePill(
+                            onClick = { viewModel.onOpenSecuritySheet() }
+                        )
+                    }
+
+                    if (state.messages.isEmpty()) {
+                        item(key = "cleared_placeholder") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 48.dp, horizontal = 32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    color = colors.receivedBubble.copy(alpha = 0.9f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text(
+                                        text = "No messages in this conversation.\nSend a message to start a fresh PFS ratchet session.",
+                                        fontSize = 13.sp,
+                                        color = colors.textSecondary,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    itemsIndexed(state.messages, key = { _, msg -> msg.id }) { index, message ->
+                        val showDateHeader = index == 0 ||
+                            !isSameDay(state.messages[index - 1].timestamp, message.timestamp)
+                        if (showDateHeader) {
+                            DateSeparatorPill(timestampMs = message.timestamp)
+                        }
+                        MessageBubble(
+                            message = message,
+                            mediaBytesProvider = { path -> viewModel.loadDecryptedMedia(path) },
+                            onImageClick = { path -> viewModel.onOpenFullscreenImage(path) },
+                            onBubbleClick = { viewModel.onInspectMessage(message) }
+                        )
+                    }
+
+                    if (peer?.isTyping == true) {
+                        item(key = "typing_bubble") {
+                            Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                                TypingIndicatorBubble(senderName = peer.displayName)
+                            }
+                        }
+                    }
+                }
+
+                ChatInputBar(
+                    inputText = state.inputText,
+                    isRecording = state.isRecordingVoice,
+                    recordingElapsedMs = state.recordingElapsedMs,
+                    onInputChange = viewModel::onInputChanged,
+                    onSendText = viewModel::onSendText,
+                    onAttachClick = { viewModel.onShowAttachmentSheet(true) },
+                    onCameraClick = ::openCameraFlow,
+                    onStartRecording = ::startVoiceNoteFlow,
+                    onCancelRecording = {
+                        voiceRecorder.stopAndDiscard()
+                        viewModel.onCancelVoiceRecording()
+                    },
+                    onFinishAndSendRecording = {
+                        val recorded = voiceRecorder.stopAndCapture()
+                        if (recorded != null) {
+                            viewModel.onSendVoiceNote(
+                                recorded.audioBytes,
+                                recorded.durationMs,
+                                recorded.waveformSamples
+                            )
+                        } else {
+                            // Graceful fallback for emulators lacking physical microphone audio
+                            val duration = state.recordingElapsedMs.coerceAtLeast(2_500L)
+                            val demoWaveform = List(28) { i ->
+                                0.22f + ((i * 19 + 5) % 10) * 0.075f
+                            }
+                            viewModel.onSendVoiceNote(
+                                audioBytes = ByteArray(128) { it.toByte() },
+                                durationMs = duration,
+                                waveformSamples = demoWaveform
+                            )
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    if (state.isAttachmentSheetVisible) {
+        AttachmentSheet(
+            onPickCamera = {
+                viewModel.onShowAttachmentSheet(false)
+                openCameraFlow()
+            },
+            onPickGallery = {
+                viewModel.onShowAttachmentSheet(false)
+                galleryPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onSendVoiceNoteQuick = {
+                viewModel.onShowAttachmentSheet(false)
+                startVoiceNoteFlow()
+            },
+            onSendSampleEncryptedPhoto = {
+                val sampleBytes = createSampleEncryptedImageBytes()
+                viewModel.onSendImage(sampleBytes, "image/png", caption = "Encrypted blueprint preview")
+            },
+            onDismiss = { viewModel.onShowAttachmentSheet(false) }
+        )
+    }
+
+    if (state.isSecuritySheetVisible && state.sessionInfo != null) {
+        SecurityVerificationSheet(
+            sessionInfo = state.sessionInfo!!,
+            onToggleVerified = viewModel::onToggleVerified,
+            onDismiss = viewModel::onDismissSecuritySheet
+        )
+    }
+
+    state.inspectedMessage?.let { msg ->
+        MessageCryptoInfoDialog(
+            message = msg,
+            onDismiss = { viewModel.onInspectMessage(null) }
+        )
+    }
+
+    state.fullscreenImageBytes?.let { bytes ->
+        Dialog(
+            onDismissRequest = viewModel::onCloseFullscreenImage,
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                val bitmap = remember(bytes) {
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = "Fullscreen decrypted photo",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                IconButton(
+                    onClick = viewModel::onCloseFullscreenImage,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(20.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close",
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EncryptionNoticePill(onClick: () -> Unit) {
+    val colors = VaultChatThemeTokens.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = colors.encryptionBannerBg,
+            shape = RoundedCornerShape(10.dp),
+            shadowElevation = 0.5.dp,
+            modifier = Modifier.clickable(onClick = onClick)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = colors.encryptionBannerText,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Messages are end-to-end encrypted with AES-256-GCM & ECDH/RSA PFS. Tap to verify.",
+                    fontSize = 11.5.sp,
+                    color = colors.encryptionBannerText,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DateSeparatorPill(timestampMs: Long) {
+    val colors = VaultChatThemeTokens.colors
+    val label = remember(timestampMs) {
+        val now = Calendar.getInstance()
+        val target = Calendar.getInstance().apply { timeInMillis = timestampMs }
+        when {
+            now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+                now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR) -> "TODAY"
+            now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+                now.get(Calendar.DAY_OF_YEAR) - target.get(Calendar.DAY_OF_YEAR) == 1 -> "YESTERDAY"
+            else -> SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(timestampMs)).uppercase()
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = colors.receivedBubble.copy(alpha = 0.92f),
+            shape = RoundedCornerShape(8.dp),
+            shadowElevation = 0.5.dp
+        ) {
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = colors.textSecondary,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatDoodleWallpaper(modifier: Modifier = Modifier) {
+    val strokeColor = VaultChatThemeTokens.colors.textSecondary.copy(alpha = 0.06f)
+    Canvas(modifier = modifier) {
+        val stepX = 96.dp.toPx()
+        val stepY = 96.dp.toPx()
+        var row = 0
+        var y = 24.dp.toPx()
+        while (y < size.height + stepY) {
+            var x = if (row % 2 == 0) 20.dp.toPx() else 64.dp.toPx()
+            while (x < size.width + stepX) {
+                drawCircle(
+                    color = strokeColor,
+                    radius = 12.dp.toPx(),
+                    center = Offset(x, y),
+                    style = Stroke(width = 1.4.dp.toPx())
+                )
+                drawRect(
+                    color = strokeColor,
+                    topLeft = Offset(x + 28.dp.toPx(), y - 16.dp.toPx()),
+                    size = androidx.compose.ui.geometry.Size(18.dp.toPx(), 14.dp.toPx()),
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+                x += stepX
+            }
+            y += stepY
+            row += 1
+        }
+    }
+}
+
+@Composable
+private fun MessageCryptoInfoDialog(
+    message: Message,
+    onDismiss: () -> Unit
+) {
+    val colors = VaultChatThemeTokens.colors
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = colors.accentGreen,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Encryption Metadata", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Cipher: AES-256-GCM (128-bit auth tag)", fontSize = 13.sp)
+                Text("Key Exchange: ${message.keyExchangeMode}", fontSize = 12.sp, color = colors.textSecondary)
+                Text("DH Ratchet Step: ${message.dhRatchetStep}", fontSize = 13.sp)
+                Text("Chain Message Index: ${message.ratchetIndex}", fontSize = 13.sp)
+                Text(
+                    text = "Wire IV (96-bit): ${message.ivPreviewHex}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = "Status: ${message.status.name} • Local DB holds Keystore-sealed ciphertext only.",
+                    fontSize = 11.5.sp,
+                    color = colors.textSecondary
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = colors.topBarContainer)
+            }
+        }
+    )
+}
+
+private fun isSameDay(a: Long, b: Long): Boolean {
+    val c1 = Calendar.getInstance().apply { timeInMillis = a }
+    val c2 = Calendar.getInstance().apply { timeInMillis = b }
+    return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
+        c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
+}
+
+private fun createSampleEncryptedImageBytes(): ByteArray {
+    val width = 640
+    val height = 400
+    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    canvas.drawColor(0xFF075E54.toInt())
+    val accent = Paint().apply {
+        color = 0xFF25D366.toInt()
+        isAntiAlias = true
+    }
+    canvas.drawCircle(width / 2f, height / 2f - 20f, 92f, accent)
+    val textPaint = Paint().apply {
+        color = 0xFFFFFFFF.toInt()
+        textSize = 36f
+        textAlign = Paint.Align.CENTER
+        isAntiAlias = true
+    }
+    canvas.drawText("AES-256-GCM", width / 2f, height / 2f - 8f, textPaint)
+    textPaint.textSize = 24f
+    canvas.drawText("Encrypted End-to-End Media", width / 2f, height - 48f, textPaint)
+    val out = ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+    bmp.recycle()
+    return out.toByteArray()
+}

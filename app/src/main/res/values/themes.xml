@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.VaultChat" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@color/vault_teal_primary</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

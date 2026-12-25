@@ -1,0 +1,6 @@
+<resources>
+    <color name="vault_teal_primary">#FF008069</color>
+    <color name="vault_teal_dark">#FF075E54</color>
+    <color name="vault_green_accent">#FF25D366</color>
+    <color name="vault_launcher_bg">#FF075E54</color>
+</resources>
