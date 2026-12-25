@@ -142,6 +142,7 @@ fun VaultChatNavHost(
                 viewModel = homeViewModel,
                 incomingInviteLink = incomingInviteLink,
                 onInviteLinkConsumed = onInviteLinkConsumed,
+                isForeground = activeChatId == null,
                 onOpenChat = onOpenChatStable
             )
             Box(

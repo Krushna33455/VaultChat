@@ -1,5 +1,6 @@
 package com.vaultchat.app.ui.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -94,12 +95,33 @@ fun HomeScreen(
     viewModel: HomeViewModel,
     incomingInviteLink: String? = null,
     onInviteLinkConsumed: () -> Unit = {},
+    isForeground: Boolean = true,
     onOpenChat: (String) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = VaultChatThemeTokens.colors
     val snackbarHostState = remember { SnackbarHostState() }
     var overflowExpanded by remember { mutableStateOf(false) }
+
+    // Return to the All chats home state before allowing Back to exit the app
+    val hasNonHomeState = overflowExpanded ||
+        state.contextMenuChat != null ||
+        state.isContactPickerVisible ||
+        state.isCreateInviteVisible ||
+        state.isJoinInviteVisible ||
+        state.isSearchActive ||
+        state.selectedFilter != ChatFilter.ALL
+    BackHandler(enabled = isForeground && hasNonHomeState) {
+        when {
+            overflowExpanded -> overflowExpanded = false
+            state.contextMenuChat != null -> viewModel.onDismissContextMenu()
+            state.isContactPickerVisible -> viewModel.onShowContactPicker(false)
+            state.isCreateInviteVisible -> viewModel.onDismissCreateInvite()
+            state.isJoinInviteVisible -> viewModel.onDismissJoinInvite()
+            state.isSearchActive -> viewModel.onSearchToggle(false)
+            state.selectedFilter != ChatFilter.ALL -> viewModel.onFilterSelected(ChatFilter.ALL)
+        }
+    }
 
     LaunchedEffect(incomingInviteLink) {
         if (!incomingInviteLink.isNullOrBlank()) {

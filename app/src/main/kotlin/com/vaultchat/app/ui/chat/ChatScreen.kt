@@ -83,6 +83,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -797,24 +802,39 @@ private fun EncryptionNoticePill(onClick: () -> Unit) {
             shadowElevation = 0.5.dp,
             modifier = Modifier.clickable(onClick = onClick)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Lock,
-                    contentDescription = null,
-                    tint = colors.encryptionBannerText,
-                    modifier = Modifier.size(13.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Messages are end-to-end encrypted with AES-256-GCM & ECDH/RSA PFS. Tap to verify.",
-                    fontSize = 11.5.sp,
-                    color = colors.encryptionBannerText,
-                    textAlign = TextAlign.Center
+            val inlineContent = remember(colors.encryptionBannerText) {
+                mapOf(
+                    "lock" to InlineTextContent(
+                        Placeholder(
+                            width = 13.sp,
+                            height = 13.sp,
+                            placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = colors.encryptionBannerText,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 )
             }
+            val bannerText = remember {
+                buildAnnotatedString {
+                    appendInlineContent("lock", "[lock]")
+                    append(" Messages are end-to-end encrypted with AES-256-GCM & ECDH/RSA PFS. Tap to verify.")
+                }
+            }
+            Text(
+                text = bannerText,
+                inlineContent = inlineContent,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = colors.encryptionBannerText,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+            )
         }
     }
 }

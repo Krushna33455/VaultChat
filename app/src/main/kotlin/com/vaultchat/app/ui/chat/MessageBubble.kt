@@ -144,6 +144,9 @@ fun MessageBubble(
 
     val isPurePhoto = message.type == MessageType.IMAGE &&
         (message.content.isBlank() || message.content == message.originalFileName)
+    val isInlineCard = isPurePhoto ||
+        message.type == MessageType.VIDEO ||
+        message.type == MessageType.FILE
 
     Row(
         modifier = modifier
@@ -164,10 +167,10 @@ fun MessageBubble(
         ) {
             Column(
                 modifier = Modifier.padding(
-                    start = if (message.type == MessageType.IMAGE) 3.dp else 10.dp,
-                    end = if (message.type == MessageType.IMAGE) 3.dp else 10.dp,
-                    top = if (message.type == MessageType.IMAGE) 3.dp else 6.dp,
-                    bottom = if (isPurePhoto) 3.dp else 5.dp
+                    start = if (isInlineCard) 3.dp else 10.dp,
+                    end = if (isInlineCard) 3.dp else 10.dp,
+                    top = if (isInlineCard) 3.dp else 6.dp,
+                    bottom = if (isInlineCard) 3.dp else 5.dp
                 )
             ) {
                 when (message.type) {
@@ -327,7 +330,7 @@ fun MessageBubble(
                             }
                         }
 
-                        if (!isPurePhoto) {
+                        if (!isInlineCard) {
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = message.content,
@@ -349,10 +352,10 @@ fun MessageBubble(
                                 message.transferState == FileTransferState.FAILED)
                         val isLoading = !hasLocal && !isMissingForReceiver && message.transferId != null
 
-                        Row(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(9.dp))
                                 .background(colors.chipInactive.copy(alpha = 0.7f))
                                 .combinedClickable(
                                     onClick = {
@@ -370,50 +373,83 @@ fun MessageBubble(
                                     },
                                     onLongClick = onBubbleLongClick
                                 )
-                                .padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF1E88E5)),
-                                contentAlignment = Alignment.Center
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (isLoading) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(20.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF1E88E5)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isLoading) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = when {
+                                                hasLocal -> Icons.Rounded.PlayArrow
+                                                isMissingForReceiver -> Icons.Rounded.Refresh
+                                                else -> Icons.Rounded.Download
+                                            },
+                                            contentDescription = "Video",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = if (message.isOutgoing) 64.dp else 46.dp)
+                                ) {
+                                    Text(
+                                        text = if (isMissingForReceiver) "Tap to request again" else "Video",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                } else {
-                                    Icon(
-                                        imageVector = when {
-                                            hasLocal -> Icons.Rounded.PlayArrow
-                                            isMissingForReceiver -> Icons.Rounded.Refresh
-                                            else -> Icons.Rounded.Download
-                                        },
-                                        contentDescription = "Video",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(24.dp)
+                                    Text(
+                                        text = formatFileSize(message.fileSizeBytes),
+                                        fontSize = 11.5.sp,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (isMissingForReceiver) "Tap to request again" else "Video",
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 8.dp, bottom = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = "Encrypted",
+                                    tint = colors.textSecondary.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(10.dp)
                                 )
                                 Text(
-                                    text = formatFileSize(message.fileSizeBytes),
-                                    fontSize = 11.5.sp,
+                                    text = timeLabel,
+                                    fontSize = 10.5.sp,
                                     color = colors.textSecondary
                                 )
+                                if (message.isOutgoing) {
+                                    ReceiptTicks(status = message.status, size = 14.dp)
+                                }
                             }
                         }
                     }
@@ -429,10 +465,10 @@ fun MessageBubble(
                                 message.transferState == FileTransferState.FAILED)
                         val isLoading = !hasLocal && !isMissingForReceiver && message.transferId != null
 
-                        Row(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(9.dp))
                                 .background(colors.chipInactive.copy(alpha = 0.7f))
                                 .combinedClickable(
                                     onClick = {
@@ -450,57 +486,91 @@ fun MessageBubble(
                                     },
                                     onLongClick = onBubbleLongClick
                                 )
-                                .padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF5E35B1)),
-                                contentAlignment = Alignment.Center
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (isLoading) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(20.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF5E35B1)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isLoading) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = if (isMissingForReceiver) Icons.Rounded.Refresh else Icons.Rounded.AttachFile,
+                                            contentDescription = "File",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 4.dp)
+                                ) {
+                                    Text(
+                                        text = message.originalFileName ?: "File",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                } else {
-                                    Icon(
-                                        imageVector = if (isMissingForReceiver) Icons.Rounded.Refresh else Icons.Rounded.AttachFile,
-                                        contentDescription = "File",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(22.dp)
+                                    Text(
+                                        text = if (isMissingForReceiver) {
+                                            "Tap to request again • ${formatFileSize(message.fileSizeBytes)}"
+                                        } else {
+                                            buildString {
+                                                append(formatFileSize(message.fileSizeBytes))
+                                                val mimeShort = message.mediaMimeType?.substringAfterLast('/')?.uppercase()
+                                                if (!mimeShort.isNullOrBlank()) {
+                                                    append(" • ")
+                                                    append(mimeShort.take(10))
+                                                }
+                                            }
+                                        },
+                                        fontSize = 11.5.sp,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(end = if (message.isOutgoing) 64.dp else 46.dp)
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = message.originalFileName ?: "File",
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 8.dp, bottom = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = "Encrypted",
+                                    tint = colors.textSecondary.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(10.dp)
                                 )
                                 Text(
-                                    text = if (isMissingForReceiver) {
-                                        "Tap to request again • ${formatFileSize(message.fileSizeBytes)}"
-                                    } else {
-                                        buildString {
-                                            append(formatFileSize(message.fileSizeBytes))
-                                            val mimeShort = message.mediaMimeType?.substringAfterLast('/')?.uppercase()
-                                            if (!mimeShort.isNullOrBlank()) {
-                                                append(" • ")
-                                                append(mimeShort.take(10))
-                                            }
-                                        }
-                                    },
-                                    fontSize = 11.5.sp,
+                                    text = timeLabel,
+                                    fontSize = 10.5.sp,
                                     color = colors.textSecondary
                                 )
+                                if (message.isOutgoing) {
+                                    ReceiptTicks(status = message.status, size = 14.dp)
+                                }
                             }
                         }
                     }
@@ -523,7 +593,7 @@ fun MessageBubble(
                     }
                 }
 
-                if (!isPurePhoto) {
+                if (!isInlineCard) {
                     Spacer(modifier = Modifier.height(2.dp))
                     Row(
                         modifier = Modifier
