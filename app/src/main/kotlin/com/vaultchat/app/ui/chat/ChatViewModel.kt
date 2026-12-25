@@ -85,35 +85,85 @@ class ChatViewModel(
         )
     }
 
+    private val isTransitionSettled = MutableStateFlow(false)
+
+    private val initialChat = chatRepository.getCachedChat(chatId)
+    private val initialMessages = chatRepository.getCachedMessages(chatId)
+
+    @Suppress("OPT_IN_USAGE")
     val uiState: StateFlow<ChatUiState> = combine(
-        chatRepository.observeChat(chatId),
-        observeMessagesUseCase(chatId),
+        isTransitionSettled,
         overlays
-    ) { chat, messages, ov ->
-        ChatUiState(
-            chat = chat,
-            messages = messages,
-            inputText = ov.input,
-            isRecordingVoice = ov.recording,
-            recordingElapsedMs = ov.elapsed,
-            isAttachmentSheetVisible = ov.attachmentSheet,
-            sessionInfo = ov.security,
-            isSecuritySheetVisible = ov.securityVisible,
-            inspectedMessage = ov.inspected,
-            fullscreenImageBytes = ov.fullscreen,
-            snackbarMessage = ov.snackbar
-        )
+    ) { settled, ov ->
+        settled to ov
+    }.let { controlFlow ->
+        combine(
+            controlFlow,
+            chatRepository.observeChat(chatId),
+            observeMessagesUseCase(chatId)
+        ) { (settled, ov), chat, messages ->
+            // During the slide transition, freeze to the preloaded snapshot so Room's
+            // initial emission never triggers a mid-animation recomposition stall!
+            if (!settled) {
+                ChatUiState(
+                    chat = initialChat,
+                    messages = initialMessages,
+                    hasLoadedMessages = initialMessages.isNotEmpty(),
+                    inputText = ov.input,
+                    isRecordingVoice = ov.recording,
+                    recordingElapsedMs = ov.elapsed,
+                    isAttachmentSheetVisible = ov.attachmentSheet,
+                    sessionInfo = ov.security,
+                    isSecuritySheetVisible = ov.securityVisible,
+                    inspectedMessage = ov.inspected,
+                    fullscreenImageBytes = ov.fullscreen,
+                    snackbarMessage = ov.snackbar
+                )
+            } else {
+                ChatUiState(
+                    chat = chat ?: initialChat,
+                    messages = messages,
+                    hasLoadedMessages = true,
+                    inputText = ov.input,
+                    isRecordingVoice = ov.recording,
+                    recordingElapsedMs = ov.elapsed,
+                    isAttachmentSheetVisible = ov.attachmentSheet,
+                    sessionInfo = ov.security,
+                    isSecuritySheetVisible = ov.securityVisible,
+                    inspectedMessage = ov.inspected,
+                    fullscreenImageBytes = ov.fullscreen,
+                    snackbarMessage = ov.snackbar
+                )
+            }
+        }
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = ChatUiState()
+        initialValue = ChatUiState(
+            chat = initialChat,
+            messages = initialMessages,
+            hasLoadedMessages = initialMessages.isNotEmpty()
+        )
     )
 
-    init {
+    private var didPostTransitionWork = false
+
+    fun onEnterTransitionFinished() {
+        if (didPostTransitionWork) return
+        didPostTransitionWork = true
+        isTransitionSettled.value = true
         viewModelScope.launch {
             chatRepository.ensureInitialized()
             markChatReadUseCase(chatId)
             chatRepository.syncPendingFiles(chatId)
+        }
+    }
+
+    init {
+        // Fallback if shown without an animated slide (e.g., direct notification open)
+        viewModelScope.launch {
+            delay(450L)
+            onEnterTransitionFinished()
         }
     }
 
@@ -370,9 +420,37 @@ class ChatViewModel(
         fullscreenImageBytes.value = null
     }
 
+    fun getCachedThumbnail(fileName: String?): android.graphics.Bitmap? {
+        if (fileName == null) return null
+        return chatRepository.getCachedThumbnail(fileName)
+    }
+
+    suspend fun loadOrDecodeThumbnail(fileName: String?): android.graphics.Bitmap? {
+        if (fileName == null) return null
+        chatRepository.getCachedThumbnail(fileName)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val bytes = chatRepository.getCachedMediaBytes(fileName)
+                ?: mediaStore.readDecryptedMedia(fileName)
+                ?: return@withContext null
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > 720 || bounds.outHeight / sample > 720) {
+                sample *= 2
+            }
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.also {
+                chatRepository.cacheThumbnail(fileName, it)
+            }
+        }
+    }
+
     fun loadDecryptedMedia(fileName: String?): ByteArray? {
         if (fileName == null) return null
-        return mediaStore.readDecryptedMedia(fileName)
+        return chatRepository.getCachedMediaBytes(fileName) ?: mediaStore.readDecryptedMedia(fileName)
     }
 
     fun onMarkReadIfVisible() {

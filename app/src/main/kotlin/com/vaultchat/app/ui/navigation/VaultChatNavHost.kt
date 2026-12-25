@@ -1,19 +1,40 @@
 package com.vaultchat.app.ui.navigation
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavType
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
 import com.vaultchat.app.di.AppContainer
 import com.vaultchat.app.di.VaultChatViewModelFactory
 import com.vaultchat.app.ui.chat.ChatScreen
 import com.vaultchat.app.ui.chat.ChatViewModel
 import com.vaultchat.app.ui.home.HomeScreen
 import com.vaultchat.app.ui.home.HomeViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 object VaultChatRoutes {
     const val HOME = "home"
@@ -22,6 +43,20 @@ object VaultChatRoutes {
     fun chatRoute(chatId: String): String = "chat/$chatId"
 }
 
+private const val SLIDE_ENTER_MS = 280
+private const val SLIDE_EXIT_MS = 240
+private val SmoothSlideEasing = FastOutSlowInEasing
+
+/**
+ * Silky WhatsApp-style GPU-composited chat transition:
+ * - Pre-loads messages + downsampled thumbnails off the main thread BEFORE mounting ChatScreen.
+ * - Composes ChatScreen off-screen at translationX = width and waits 2 frames so Measure/Layout/
+ *   GPU upload finish completely before starting the glide.
+ * - Freezes Room emissions in ChatViewModel until the glide completes, eliminating the halfway
+ *   recomposition stall.
+ * - Animates strictly via RenderThread `graphicsLayer { translationX = ... }` with zero clipping
+ *   overhead or layout invalidation.
+ */
 @Composable
 fun VaultChatNavHost(
     container: AppContainer,
@@ -29,47 +64,134 @@ fun VaultChatNavHost(
     incomingInviteLink: String? = null,
     onInviteLinkConsumed: () -> Unit = {}
 ) {
-    val navController = rememberNavController()
+    val scope = rememberCoroutineScope()
+    val slideProgress = remember { Animatable(0f) }
+    var activeChatId by remember { mutableStateOf<String?>(null) }
+    var isTransitioning by remember { mutableStateOf(false) }
+    val currentChatVmRef = remember { arrayOfNulls<ChatViewModel>(1) }
 
-    LaunchedEffect(initialChatId) {
-        if (!initialChatId.isNullOrBlank()) {
-            navController.navigate(VaultChatRoutes.chatRoute(initialChatId)) {
-                launchSingleTop = true
+    fun openChat(chatId: String, animate: Boolean = true) {
+        if (isTransitioning || activeChatId == chatId) return
+        isTransitioning = true
+        scope.launch {
+            container.chatRepository.prepareChatForOpen(chatId)
+            slideProgress.snapTo(0f)
+            activeChatId = chatId
+            if (animate) {
+                // Let Compose finish initial compose/measure/layout and let RenderThread upload
+                // the ChatScreen GPU layer completely BEFORE animateTo starts its clock.
+                withFrameNanos { }
+                withFrameNanos { }
+                delay(16L)
+                slideProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(SLIDE_ENTER_MS, easing = SmoothSlideEasing)
+                )
+            } else {
+                slideProgress.snapTo(1f)
             }
+            currentChatVmRef[0]?.onEnterTransitionFinished()
+            isTransitioning = false
         }
     }
 
-    NavHost(
-        navController = navController,
-        startDestination = VaultChatRoutes.HOME
-    ) {
-        composable(VaultChatRoutes.HOME) {
-            val homeViewModel: HomeViewModel = viewModel(
-                factory = VaultChatViewModelFactory.forHome(container)
+    fun closeChat() {
+        if (isTransitioning || activeChatId == null) return
+        isTransitioning = true
+        scope.launch {
+            slideProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(SLIDE_EXIT_MS, easing = SmoothSlideEasing)
             )
+            currentChatVmRef[0] = null
+            activeChatId = null
+            isTransitioning = false
+        }
+    }
+
+    val onOpenChatStable = remember { { chatId: String -> openChat(chatId, animate = true) } }
+
+    LaunchedEffect(initialChatId) {
+        if (!initialChatId.isNullOrBlank()) {
+            openChat(initialChatId, animate = false)
+        }
+    }
+
+    BackHandler(enabled = activeChatId != null && !isTransitioning) {
+        closeChat()
+    }
+
+    val homeViewModel: HomeViewModel = viewModel(
+        factory = VaultChatViewModelFactory.forHome(container)
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        // HomeScreen stays warm underneath — subtle GPU parallax, zero recomposition
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    translationX = -slideProgress.value * size.width * 0.22f
+                }
+        ) {
             HomeScreen(
                 viewModel = homeViewModel,
                 incomingInviteLink = incomingInviteLink,
                 onInviteLinkConsumed = onInviteLinkConsumed,
-                onOpenChat = { chatId ->
-                    navController.navigate(VaultChatRoutes.chatRoute(chatId))
-                }
+                onOpenChat = onOpenChatStable
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawBehind {
+                        val alpha = slideProgress.value * 0.2f
+                        if (alpha > 0.001f) {
+                            drawRect(color = Color.Black.copy(alpha = alpha))
+                        }
+                    }
             )
         }
 
-        composable(
-            route = VaultChatRoutes.CHAT,
-            arguments = listOf(navArgument("chatId") { type = NavType.StringType })
-        ) { backStackEntry ->
-            val chatId = backStackEntry.arguments?.getString("chatId") ?: return@composable
-            val chatViewModel: ChatViewModel = viewModel(
-                key = "chat_vm_$chatId",
-                factory = VaultChatViewModelFactory.forChat(container, chatId)
-            )
-            ChatScreen(
-                viewModel = chatViewModel,
-                onNavigateBack = { navController.popBackStack() }
-            )
+        val chatId = activeChatId
+        if (chatId != null) {
+            val chatOwner = remember(chatId) {
+                object : ViewModelStoreOwner {
+                    override val viewModelStore: ViewModelStore = ViewModelStore()
+                }
+            }
+            DisposableEffect(chatOwner) {
+                onDispose {
+                    currentChatVmRef[0] = null
+                    chatOwner.viewModelStore.clear()
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationX = (1f - slideProgress.value) * size.width
+                    }
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                CompositionLocalProvider(LocalViewModelStoreOwner provides chatOwner) {
+                    val chatViewModel: ChatViewModel = viewModel(
+                        key = "chat_vm_$chatId",
+                        factory = VaultChatViewModelFactory.forChat(container, chatId)
+                    )
+                    SideEffect {
+                        currentChatVmRef[0] = chatViewModel
+                    }
+                    ChatScreen(
+                        viewModel = chatViewModel,
+                        onNavigateBack = { closeChat() }
+                    )
+                }
+            }
         }
     }
 }

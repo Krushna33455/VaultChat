@@ -41,6 +41,9 @@ import com.vaultchat.app.domain.repository.UserRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -83,6 +86,16 @@ class ChatRepositoryImpl(
     private var initialized = false
     private val processedInviteMsgIds = ConcurrentHashMap.newKeySet<String>()
     private val lastSyncByChatMs = ConcurrentHashMap<String, Long>()
+    // In-memory decrypted snapshot cache for instant zero-flash WhatsApp-style chat opening
+    private val cachedChatsById = ConcurrentHashMap<String, Chat>()
+    private val cachedMessagesByChatId = ConcurrentHashMap<String, List<Message>>()
+    private val cachedMediaBytes = object : android.util.LruCache<String, ByteArray>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+    // Pre-decoded, downsampled thumbnails (max 720px) so photo bubbles render in 0ms during slide animation
+    private val cachedThumbnails = object : android.util.LruCache<String, android.graphics.Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: android.graphics.Bitmap): Int = value.byteCount
+    }
 
     private val p2pManager: P2pFileTransferManager? = if (appContext != null && inviteLinkManager != null) {
         P2pFileTransferManager(
@@ -226,11 +239,160 @@ class ChatRepositoryImpl(
             transport.connect(localIdentity.userId)
         }
         initialized = true
+        preloadAllChats()
+    }
+
+    override fun getCachedChat(chatId: String): Chat? = cachedChatsById[chatId]
+
+    override fun getCachedMessages(chatId: String): List<Message> =
+        cachedMessagesByChatId[chatId].orEmpty()
+
+    override fun getCachedMediaBytes(fileName: String): ByteArray? =
+        cachedMediaBytes.get(fileName)
+
+    override fun getCachedThumbnail(fileName: String): android.graphics.Bitmap? =
+        cachedThumbnails.get(fileName)
+
+    override fun cacheThumbnail(fileName: String, bitmap: android.graphics.Bitmap) {
+        if (!bitmap.isRecycled) {
+            cachedThumbnails.put(fileName, bitmap)
+        }
+    }
+
+    override fun preloadAllChats() {
+        scope.launch {
+            runCatching {
+                val chatIds = cachedChatsById.keys.toList()
+                chatIds.forEach { chatId ->
+                    prepareChatForOpen(chatId)
+                }
+            }
+        }
+    }
+
+    /**
+     * Multi-threaded pre-load executed BEFORE starting the slide transition so Frame 1
+     * already has decrypted messages and downsampled thumbnails ready in memory.
+     */
+    override suspend fun prepareChatForOpen(chatId: String): Unit = withContext(Dispatchers.IO) {
+        runCatching {
+            val chatRow = chatDao.getChatById(chatId)
+            if (chatRow != null && !cachedChatsById.containsKey(chatId)) {
+                val peer = userDao.getUserById(chatRow.peerUserId)
+                if (peer != null) {
+                    val preview = unsealPreview(
+                        chatRow.encryptedPreviewCiphertext,
+                        chatRow.encryptedPreviewIv
+                    )
+                    cachedChatsById[chatId] = Chat(
+                        id = chatRow.id,
+                        peerUser = peer.toDomain(),
+                        lastMessagePreview = preview,
+                        lastMessageTimestamp = chatRow.lastMessageTimestamp,
+                        lastMessageSenderId = chatRow.lastMessageSenderId,
+                        lastMessageType = chatRow.lastMessageType?.let {
+                            runCatching { MessageType.valueOf(it) }.getOrNull()
+                        },
+                        lastMessageStatus = chatRow.lastMessageStatus?.let {
+                            runCatching { MessageStatus.valueOf(it) }.getOrNull()
+                        },
+                        unreadCount = chatRow.unreadCount,
+                        isArchived = chatRow.isArchived,
+                        isMuted = chatRow.isMuted,
+                        isPinned = chatRow.isPinned,
+                        draftText = chatRow.draftText
+                    )
+                }
+            }
+
+            val entities = messageDao.getMessagesByChat(chatId)
+            // Unseal messages in parallel across CPU cores for large chats
+            val mapped = coroutineScope {
+                entities.map { entity ->
+                    async(Dispatchers.Default) { mapMessageEntity(entity) }
+                }.awaitAll()
+            }
+            cachedMessagesByChatId[chatId] = mapped
+
+            // Decode recent photo thumbnails in parallel off the UI thread
+            val imagePaths = mapped.asReversed()
+                .filter { it.type == MessageType.IMAGE && !it.isDeleted && it.mediaPath != null }
+                .take(8)
+                .mapNotNull { it.mediaPath }
+                .filter { cachedThumbnails.get(it) == null }
+
+            if (imagePaths.isNotEmpty()) {
+                coroutineScope {
+                    imagePaths.map { fileName ->
+                        async(Dispatchers.IO) {
+                            val bytes = cachedMediaBytes.get(fileName)
+                                ?: mediaStore.readDecryptedMedia(fileName)?.also {
+                                    if (it.size <= 3 * 1024 * 1024) cachedMediaBytes.put(fileName, it)
+                                } ?: return@async
+                            decodeSampledThumbnail(bytes, 720)?.let { bmp ->
+                                cachedThumbnails.put(fileName, bmp)
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+        }
+    }
+
+    private fun prewarmRecentImages(messages: List<Message>) {
+        messages.asReversed()
+            .filter { it.type == MessageType.IMAGE && !it.isDeleted && it.mediaPath != null }
+            .take(8)
+            .forEach { msg ->
+                val fileName = msg.mediaPath ?: return@forEach
+                if (cachedThumbnails.get(fileName) != null) return@forEach
+                val bytes = cachedMediaBytes.get(fileName) ?: mediaStore.readDecryptedMedia(fileName)?.also {
+                    if (it.size <= 3 * 1024 * 1024) cachedMediaBytes.put(fileName, it)
+                } ?: return@forEach
+                decodeSampledThumbnail(bytes, 720)?.let { bmp ->
+                    cachedThumbnails.put(fileName, bmp)
+                }
+            }
+    }
+
+    private fun decodeSampledThumbnail(bytes: ByteArray, maxDimPx: Int): android.graphics.Bitmap? {
+        return runCatching {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > maxDimPx || bounds.outHeight / sample > maxDimPx) {
+                sample *= 2
+            }
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }.getOrNull()
+    }
+
+    private fun mapMessageEntity(entity: MessageEntity): Message {
+        val plaintext = runCatching {
+            encryptionRepository.unsealFromStorage(
+                entity.sealedContentCiphertext,
+                entity.sealedContentIv
+            ).toString(Charsets.UTF_8)
+        }.getOrDefault("[Unable to decrypt]")
+
+        val mediaFile = if (entity.isDeleted) {
+            null
+        } else {
+            entity.encryptedMediaFileName?.takeIf { mediaStore.exists(it) }
+        }
+        return entity.toDomain(
+            decryptedContent = plaintext,
+            resolvedMediaPath = mediaFile
+        )
     }
 
     override fun observeChats(): Flow<List<Chat>> =
         chatDao.observeChatsWithPeers().map { rows ->
-            rows.map { row ->
+            val mapped = rows.map { row ->
                 val preview = unsealPreview(
                     row.chat.encryptedPreviewCiphertext,
                     row.chat.encryptedPreviewIv
@@ -240,6 +402,20 @@ class ChatRepositoryImpl(
                     messageCount = if (preview.isNotEmpty() || row.chat.lastMessageType != null) 1 else 0
                 )
             }
+            mapped.forEach { chat ->
+                val isNew = !cachedChatsById.containsKey(chat.id)
+                cachedChatsById[chat.id] = chat
+                if (isNew) {
+                    scope.launch {
+                        runCatching {
+                            val msgs = messageDao.getMessagesByChat(chat.id).map(::mapMessageEntity)
+                            cachedMessagesByChatId[chat.id] = msgs
+                            prewarmRecentImages(msgs)
+                        }
+                    }
+                }
+            }
+            mapped
         }
 
     override fun observeChat(chatId: String): Flow<Chat?> =
@@ -252,29 +428,14 @@ class ChatRepositoryImpl(
                 it.toDomain(
                     decryptedPreview = preview,
                     messageCount = messageDao.countMessagesForChat(chatId)
-                )
+                ).also { chat -> cachedChatsById[chat.id] = chat }
             }
         }
 
     override fun observeMessages(chatId: String): Flow<List<Message>> =
         messageDao.observeMessagesByChat(chatId).map { entities ->
-            entities.map { entity ->
-                val plaintext = runCatching {
-                    encryptionRepository.unsealFromStorage(
-                        entity.sealedContentCiphertext,
-                        entity.sealedContentIv
-                    ).toString(Charsets.UTF_8)
-                }.getOrDefault("[Unable to decrypt]")
-
-                val mediaFile = if (entity.isDeleted) {
-                    null
-                } else {
-                    entity.encryptedMediaFileName?.takeIf { mediaStore.exists(it) }
-                }
-                entity.toDomain(
-                    decryptedContent = plaintext,
-                    resolvedMediaPath = mediaFile
-                )
+            entities.map(::mapMessageEntity).also { list ->
+                cachedMessagesByChatId[chatId] = list
             }
         }
 
@@ -665,7 +826,11 @@ class ChatRepositoryImpl(
 
     private suspend fun applyLocalMessageDeletion(entity: MessageEntity, deletedByPeer: Boolean) {
         val label = if (deletedByPeer) "This message was deleted" else "You deleted this message"
-        entity.encryptedMediaFileName?.let { mediaStore.deleteMedia(it) }
+        entity.encryptedMediaFileName?.let {
+            mediaStore.deleteMedia(it)
+            cachedMediaBytes.remove(it)
+            cachedThumbnails.remove(it)
+        }
         entity.transferId?.let { p2pManager?.clearTransferState(it) }
         val (sealedCt, sealedIv) = encryptionRepository.sealForStorage(label.toByteArray(Charsets.UTF_8))
         messageDao.markMessageDeleted(
@@ -1375,7 +1540,11 @@ class ChatRepositoryImpl(
 
     override suspend fun deleteLocalFileOnly(messageId: String) {
         val entity = messageDao.getMessageById(messageId) ?: return
-        entity.encryptedMediaFileName?.let { mediaStore.deleteMedia(it) }
+        entity.encryptedMediaFileName?.let {
+            mediaStore.deleteMedia(it)
+            cachedMediaBytes.remove(it)
+            cachedThumbnails.remove(it)
+        }
         entity.transferId?.let { p2pManager?.clearTransferState(it) }
         messageDao.markLocalFileDeleted(messageId)
     }
@@ -1683,6 +1852,11 @@ class ChatRepositoryImpl(
     override suspend fun clearChatHistory(chatId: String) {
         val messages = messageDao.getMessagesByChat(chatId)
         val mediaFilesToDelete = messages.mapNotNull { it.encryptedMediaFileName }
+        mediaFilesToDelete.forEach {
+            cachedMediaBytes.remove(it)
+            cachedThumbnails.remove(it)
+        }
+        cachedMessagesByChatId.remove(chatId)
         messages.mapNotNull { it.transferId }.forEach { p2pManager?.clearTransferState(it) }
         database.withTransaction {
             messageDao.deleteMessagesByChatId(chatId)
@@ -1696,6 +1870,12 @@ class ChatRepositoryImpl(
     override suspend fun deleteChat(chatId: String) {
         val messages = messageDao.getMessagesByChat(chatId)
         val mediaFilesToDelete = messages.mapNotNull { it.encryptedMediaFileName }
+        mediaFilesToDelete.forEach {
+            cachedMediaBytes.remove(it)
+            cachedThumbnails.remove(it)
+        }
+        cachedMessagesByChatId.remove(chatId)
+        cachedChatsById.remove(chatId)
         messages.mapNotNull { it.transferId }.forEach { p2pManager?.clearTransferState(it) }
         val removedRoom = inviteLinkManager?.removeRoom(chatId)
         removedRoom?.let { inviteRelayClient?.unsubscribe(it.topic) }

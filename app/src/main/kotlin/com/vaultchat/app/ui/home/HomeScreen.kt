@@ -49,6 +49,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -273,11 +274,11 @@ fun HomeScreen(
                     Icon(
                         imageVector = Icons.Rounded.Link,
                         contentDescription = null,
-                        tint = colors.topBarContainer,
+                        tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Join Link", color = colors.topBarContainer, fontSize = 13.sp)
+                    Text("Join Link", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
                 }
             }
 
@@ -507,7 +508,7 @@ private fun ChatFilterChip(
             containerColor = colors.chipInactive,
             selectedContainerColor = colors.chipActive,
             labelColor = colors.textSecondary,
-            selectedLabelColor = colors.topBarContainer
+            selectedLabelColor = MaterialTheme.colorScheme.primary
         )
     )
 }
@@ -525,7 +526,7 @@ private fun ArchivedBannerRow(count: Int, onClick: () -> Unit) {
         Icon(
             imageVector = Icons.Outlined.Archive,
             contentDescription = "Archived chats",
-            tint = colors.topBarContainer,
+            tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(22.dp)
         )
         Spacer(modifier = Modifier.width(22.dp))
@@ -540,7 +541,7 @@ private fun ArchivedBannerRow(count: Int, onClick: () -> Unit) {
             text = count.toString(),
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
-            color = colors.topBarContainer
+            color = MaterialTheme.colorScheme.primary
         )
     }
     HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 74.dp))

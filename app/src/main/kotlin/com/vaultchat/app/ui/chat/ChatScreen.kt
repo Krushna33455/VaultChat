@@ -73,6 +73,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -116,21 +117,26 @@ fun ChatScreen(
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = if (state.messages.isNotEmpty()) state.messages.lastIndex + 1 else 0
+    )
+    var hasScrolledInitially by remember { mutableStateOf(state.messages.isNotEmpty()) }
     val snackbarHostState = remember { SnackbarHostState() }
     var menuExpanded by remember { mutableStateOf(false) }
     var longPressedMessage by remember { mutableStateOf<Message?>(null) }
 
-    val voiceRecorder = remember { VoiceNoteRecorder(context) }
+    val voiceRecorderHolder = remember { mutableStateOf<VoiceNoteRecorder?>(null) }
+    fun getVoiceRecorder(): VoiceNoteRecorder =
+        voiceRecorderHolder.value ?: VoiceNoteRecorder(context).also { voiceRecorderHolder.value = it }
     DisposableEffect(Unit) {
-        onDispose { voiceRecorder.stopAndDiscard() }
+        onDispose { voiceRecorderHolder.value?.stopAndDiscard() }
     }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            voiceRecorder.startRecording()
+            getVoiceRecorder().startRecording()
         }
         // Starts timer even if running in emulator without microphone hardware
         viewModel.onStartVoiceRecording()
@@ -199,7 +205,7 @@ fun ChatScreen(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            voiceRecorder.startRecording()
+            getVoiceRecorder().startRecording()
             viewModel.onStartVoiceRecording()
         } else {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -220,7 +226,12 @@ fun ChatScreen(
 
     LaunchedEffect(state.messages.size, state.chat?.peerUser?.isTyping) {
         if (state.messages.isNotEmpty()) {
-            listState.animateScrollToItem(state.messages.lastIndex)
+            if (!hasScrolledInitially) {
+                listState.scrollToItem(state.messages.lastIndex)
+                hasScrolledInitially = true
+            } else {
+                listState.animateScrollToItem(state.messages.lastIndex)
+            }
             viewModel.onMarkReadIfVisible()
         }
     }
@@ -253,20 +264,30 @@ fun ChatScreen(
                         AvatarBadge(
                             initials = peer?.initials ?: "?",
                             colorHex = peer?.avatarColorHex ?: 0xFF008069,
-                            size = 38.dp,
+                            size = 36.dp,
                             isOnline = peer?.isOnline ?: false,
                             showOnlineDot = false
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = peer?.displayName ?: "VaultChat",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = peer?.displayName ?: "VaultChat",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = "Verified encryption",
+                                    tint = Color(0xFFA7F3D0),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
                             Text(
                                 text = when {
                                     peer?.isTyping == true -> "is typing..."
@@ -276,6 +297,8 @@ fun ChatScreen(
                                     else -> "end-to-end encrypted"
                                 },
                                 fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 color = if (peer?.isTyping == true) {
                                     Color(0xFFA7F3D0)
                                 } else {
@@ -286,22 +309,20 @@ fun ChatScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.onOpenSecuritySheet() }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = "Verify encryption keys",
-                            tint = Color(0xFFA7F3D0),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    IconButton(onClick = { viewModel.onOpenSecuritySheet() }) {
+                    IconButton(
+                        onClick = { viewModel.onOpenSecuritySheet() },
+                        modifier = Modifier.size(40.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Outlined.Videocam,
                             contentDescription = "Encrypted video call",
                             tint = Color.White
                         )
                     }
-                    IconButton(onClick = { viewModel.onOpenSecuritySheet() }) {
+                    IconButton(
+                        onClick = { viewModel.onOpenSecuritySheet() },
+                        modifier = Modifier.size(40.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Outlined.Call,
                             contentDescription = "Encrypted voice call",
@@ -309,7 +330,10 @@ fun ChatScreen(
                         )
                     }
                     Box {
-                        IconButton(onClick = { menuExpanded = true }) {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.size(40.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.MoreVert,
                                 contentDescription = "More options",
@@ -365,15 +389,13 @@ fun ChatScreen(
         },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
     ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .background(colors.chatWallpaper)
-        ) {
-            ChatDoodleWallpaper(modifier = Modifier.fillMaxSize())
-
-            Column(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .background(colors.chatWallpaper)
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.weight(1f),
@@ -385,7 +407,7 @@ fun ChatScreen(
                         )
                     }
 
-                    if (state.messages.isEmpty()) {
+                    if (state.hasLoadedMessages && state.messages.isEmpty()) {
                         item(key = "cleared_placeholder") {
                             Box(
                                 modifier = Modifier
@@ -409,7 +431,11 @@ fun ChatScreen(
                         }
                     }
 
-                    itemsIndexed(state.messages, key = { _, msg -> msg.id }) { index, message ->
+                    itemsIndexed(
+                        items = state.messages,
+                        key = { _, msg -> msg.id },
+                        contentType = { _, msg -> if (msg.isDeleted) "deleted" else msg.type.name }
+                    ) { index, message ->
                         val showDateHeader = index == 0 ||
                             !isSameDay(state.messages[index - 1].timestamp, message.timestamp)
                         if (showDateHeader) {
@@ -417,7 +443,8 @@ fun ChatScreen(
                         }
                         MessageBubble(
                             message = message,
-                            mediaBytesProvider = { path -> viewModel.loadDecryptedMedia(path) },
+                            thumbnailProvider = { path -> viewModel.getCachedThumbnail(path) },
+                            thumbnailLoader = { path -> viewModel.loadOrDecodeThumbnail(path) },
                             onImageClick = { path -> viewModel.onOpenFullscreenImage(path) },
                             onOpenMediaClick = { targetMsg ->
                                 val path = targetMsg.mediaPath ?: return@MessageBubble
@@ -471,11 +498,11 @@ fun ChatScreen(
                     onCameraClick = ::openCameraFlow,
                     onStartRecording = ::startVoiceNoteFlow,
                     onCancelRecording = {
-                        voiceRecorder.stopAndDiscard()
+                        voiceRecorderHolder.value?.stopAndDiscard()
                         viewModel.onCancelVoiceRecording()
                     },
                     onFinishAndSendRecording = {
-                        val recorded = voiceRecorder.stopAndCapture()
+                        val recorded = voiceRecorderHolder.value?.stopAndCapture()
                         if (recorded != null) {
                             viewModel.onSendVoiceNote(
                                 recorded.audioBytes,
@@ -830,33 +857,45 @@ private fun DateSeparatorPill(timestampMs: Long) {
 
 @Composable
 private fun ChatDoodleWallpaper(modifier: Modifier = Modifier) {
-    val strokeColor = VaultChatThemeTokens.colors.textSecondary.copy(alpha = 0.06f)
-    Canvas(modifier = modifier) {
-        val stepX = 96.dp.toPx()
-        val stepY = 96.dp.toPx()
-        var row = 0
-        var y = 24.dp.toPx()
-        while (y < size.height + stepY) {
-            var x = if (row % 2 == 0) 20.dp.toPx() else 64.dp.toPx()
-            while (x < size.width + stepX) {
-                drawCircle(
-                    color = strokeColor,
-                    radius = 12.dp.toPx(),
-                    center = Offset(x, y),
-                    style = Stroke(width = 1.4.dp.toPx())
-                )
-                drawRect(
-                    color = strokeColor,
-                    topLeft = Offset(x + 28.dp.toPx(), y - 16.dp.toPx()),
-                    size = androidx.compose.ui.geometry.Size(18.dp.toPx(), 14.dp.toPx()),
-                    style = Stroke(width = 1.2.dp.toPx())
-                )
-                x += stepX
+    val strokeColor = VaultChatThemeTokens.colors.textSecondary.copy(alpha = 0.055f)
+    Box(
+        modifier = modifier
+            .graphicsLayer { }
+            .drawWithCache {
+                val stepX = 96.dp.toPx()
+                val stepY = 96.dp.toPx()
+                val circleStroke = Stroke(width = 1.4.dp.toPx())
+                val rectStroke = Stroke(width = 1.2.dp.toPx())
+                val radius = 12.dp.toPx()
+                val rectOffsetX = 28.dp.toPx()
+                val rectOffsetY = 16.dp.toPx()
+                val rectSize = androidx.compose.ui.geometry.Size(18.dp.toPx(), 14.dp.toPx())
+                onDrawBehind {
+                    var row = 0
+                    var y = 24.dp.toPx()
+                    while (y < size.height + stepY) {
+                        var x = if (row % 2 == 0) 20.dp.toPx() else 64.dp.toPx()
+                        while (x < size.width + stepX) {
+                            drawCircle(
+                                color = strokeColor,
+                                radius = radius,
+                                center = Offset(x, y),
+                                style = circleStroke
+                            )
+                            drawRect(
+                                color = strokeColor,
+                                topLeft = Offset(x + rectOffsetX, y - rectOffsetY),
+                                size = rectSize,
+                                style = rectStroke
+                            )
+                            x += stepX
+                        }
+                        y += stepY
+                        row += 1
+                    }
+                }
             }
-            y += stepY
-            row += 1
-        }
-    }
+    )
 }
 
 @Composable

@@ -1,6 +1,6 @@
 package com.vaultchat.app.ui.chat
 
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -39,6 +39,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,11 +63,16 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private val TIME_FORMATTER: ThreadLocal<SimpleDateFormat> = ThreadLocal.withInitial {
+    SimpleDateFormat("HH:mm", Locale.getDefault())
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MessageBubble(
     message: Message,
-    mediaBytesProvider: (String?) -> ByteArray?,
+    thumbnailProvider: (String?) -> Bitmap? = { null },
+    thumbnailLoader: suspend (String?) -> Bitmap? = { null },
     onImageClick: (String) -> Unit,
     onOpenMediaClick: (Message) -> Unit = {},
     onReceiveOrResumeClick: (String) -> Unit = {},
@@ -84,7 +90,7 @@ fun MessageBubble(
     }
 
     val timeLabel = remember(message.timestamp) {
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
+        TIME_FORMATTER.get()?.format(Date(message.timestamp)).orEmpty()
     }
 
     // WhatsApp-style deleted message tombstone
@@ -98,7 +104,7 @@ fun MessageBubble(
             Surface(
                 shape = bubbleShape,
                 color = bubbleColor,
-                shadowElevation = 0.6.dp,
+                shadowElevation = 0.dp,
                 modifier = Modifier
                     .widthIn(max = 280.dp)
                     .combinedClickable(
@@ -148,7 +154,7 @@ fun MessageBubble(
         Surface(
             shape = bubbleShape,
             color = bubbleColor,
-            shadowElevation = 0.8.dp,
+            shadowElevation = 0.dp,
             modifier = Modifier
                 .widthIn(max = if (message.type == MessageType.IMAGE) 264.dp else 290.dp)
                 .combinedClickable(
@@ -166,10 +172,15 @@ fun MessageBubble(
             ) {
                 when (message.type) {
                     MessageType.IMAGE -> {
-                        val imageBitmap = remember(message.mediaPath) {
-                            val bytes = mediaBytesProvider(message.mediaPath) ?: return@remember null
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                        val cachedBmp = remember(message.mediaPath) {
+                            thumbnailProvider(message.mediaPath)
                         }
+                        val loadedBmp by produceState(initialValue = cachedBmp, message.mediaPath) {
+                            if (value == null && message.mediaPath != null) {
+                                value = thumbnailLoader(message.mediaPath)
+                            }
+                        }
+                        val imageBitmap = remember(loadedBmp) { loadedBmp?.asImageBitmap() }
                         val aspect = remember(imageBitmap) {
                             if (imageBitmap != null && imageBitmap.height > 0) {
                                 (imageBitmap.width.toFloat() / imageBitmap.height.toFloat())

@@ -7,6 +7,7 @@ import com.vaultchat.app.domain.model.Message
 data class ChatUiState(
     val chat: Chat? = null,
     val messages: List<Message> = emptyList(),
+    val hasLoadedMessages: Boolean = false,
     val inputText: String = "",
     val isRecordingVoice: Boolean = false,
     val recordingElapsedMs: Long = 0L,

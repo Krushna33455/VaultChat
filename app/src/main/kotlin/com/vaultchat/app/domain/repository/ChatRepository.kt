@@ -98,4 +98,16 @@ interface ChatRepository {
 
     suspend fun simulateIncomingEncryptedMessage(chatId: String? = null)
     suspend fun ensureInitialized()
+
+    /**
+     * In-memory preloaded snapshots so ChatScreen renders peer header, messages, and
+     * recently viewed photos on the very first frame of the slide transition.
+     */
+    fun getCachedChat(chatId: String): Chat? = null
+    fun getCachedMessages(chatId: String): List<Message> = emptyList()
+    fun getCachedMediaBytes(fileName: String): ByteArray? = null
+    fun getCachedThumbnail(fileName: String): android.graphics.Bitmap? = null
+    fun cacheThumbnail(fileName: String, bitmap: android.graphics.Bitmap) {}
+    fun preloadAllChats() {}
+    suspend fun prepareChatForOpen(chatId: String) {}
 }
