@@ -150,7 +150,6 @@ class ChatViewModel(
         viewModelScope.launch {
             runCatching {
                 sendMessageUseCase.sendImage(chatId, imageBytes, mimeType, caption)
-                snackbarMessage.value = "Photo encrypted & queued for P2P delivery"
             }.onFailure {
                 snackbarMessage.value = "Failed to send image: ${it.message}"
             }
@@ -166,10 +165,8 @@ class ChatViewModel(
     ) {
         isAttachmentSheetVisible.value = false
         viewModelScope.launch {
-            snackbarMessage.value = "Encrypting video locally..."
             runCatching {
                 sendMessageUseCase.sendVideo(chatId, inputStreamProvider, fileName, mimeType, durationMs, caption)
-                snackbarMessage.value = "Video encrypted & offered via P2P"
             }.onFailure {
                 snackbarMessage.value = "Failed to send video: ${it.message}"
             }
@@ -184,10 +181,8 @@ class ChatViewModel(
     ) {
         isAttachmentSheetVisible.value = false
         viewModelScope.launch {
-            snackbarMessage.value = "Encrypting file locally..."
             runCatching {
                 sendMessageUseCase.sendFile(chatId, inputStreamProvider, fileName, mimeType, caption)
-                snackbarMessage.value = "File encrypted & offered via P2P"
             }.onFailure {
                 snackbarMessage.value = "Failed to send file: ${it.message}"
             }
@@ -223,6 +218,26 @@ class ChatViewModel(
                 snackbarMessage.value = "Local encrypted copy deleted"
             }.onFailure {
                 snackbarMessage.value = "Delete failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onDeleteMessageForMe(message: Message) {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.deleteMessageForMe(message.id)
+            }.onFailure {
+                snackbarMessage.value = "Delete failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onDeleteMessageForEveryone(message: Message) {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.deleteMessageForEveryone(message.id)
+            }.onFailure {
+                snackbarMessage.value = "Delete for everyone failed: ${it.message}"
             }
         }
     }

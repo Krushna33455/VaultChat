@@ -18,6 +18,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +41,10 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.AlertDialog
@@ -47,6 +53,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -59,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,8 +77,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -102,10 +114,12 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = VaultChatThemeTokens.colors
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
     var menuExpanded by remember { mutableStateOf(false) }
+    var longPressedMessage by remember { mutableStateOf<Message?>(null) }
 
     val voiceRecorder = remember { VoiceNoteRecorder(context) }
     DisposableEffect(Unit) {
@@ -429,8 +443,12 @@ fun ChatScreen(
                             },
                             onReceiveOrResumeClick = { tid -> viewModel.onReceiveOrResumeFile(tid) },
                             onRequestResendClick = { tid -> viewModel.onRequestResendFile(tid) },
-                            onDeleteLocalCopyClick = { targetMsg -> viewModel.onDeleteLocalFile(targetMsg) },
-                            onBubbleClick = { viewModel.onInspectMessage(message) }
+                            onBubbleClick = {
+                                if (!message.isDeleted && message.type != com.vaultchat.app.domain.model.MessageType.IMAGE) {
+                                    viewModel.onInspectMessage(message)
+                                }
+                            },
+                            onBubbleLongClick = { longPressedMessage = message }
                         )
                     }
 
@@ -531,40 +549,207 @@ fun ChatScreen(
         )
     }
 
+    longPressedMessage?.let { targetMsg ->
+        MessageActionsSheet(
+            message = targetMsg,
+            onCopy = {
+                clipboardManager.setText(AnnotatedString(targetMsg.content))
+                longPressedMessage = null
+            },
+            onInspect = {
+                longPressedMessage = null
+                viewModel.onInspectMessage(targetMsg)
+            },
+            onDeleteForMe = {
+                longPressedMessage = null
+                viewModel.onDeleteMessageForMe(targetMsg)
+            },
+            onDeleteForEveryone = {
+                longPressedMessage = null
+                viewModel.onDeleteMessageForEveryone(targetMsg)
+            },
+            onDismiss = { longPressedMessage = null }
+        )
+    }
+
     state.fullscreenImageBytes?.let { bytes ->
-        Dialog(
-            onDismissRequest = viewModel::onCloseFullscreenImage,
-            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ZoomableFullscreenPhotoDialog(
+            bytes = bytes,
+            onDismiss = viewModel::onCloseFullscreenImage
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MessageActionsSheet(
+    message: Message,
+    onCopy: () -> Unit,
+    onInspect: () -> Unit,
+    onDeleteForMe: () -> Unit,
+    onDeleteForEveryone: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = VaultChatThemeTokens.colors
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center
-            ) {
-                val bitmap = remember(bytes) {
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                }
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap,
-                        contentDescription = "Fullscreen decrypted photo",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-                IconButton(
-                    onClick = viewModel::onCloseFullscreenImage,
+            if (!message.isDeleted && message.type == com.vaultchat.app.domain.model.MessageType.TEXT) {
+                Row(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(20.dp)
+                        .fillMaxWidth()
+                        .clickable(onClick = onCopy)
+                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = Color.White
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text("Copy", fontSize = 15.sp, color = colors.textPrimary)
+                }
+            }
+            if (!message.isDeleted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onInspect)
+                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text("Encryption info", fontSize = 15.sp, color = colors.textPrimary)
+                }
+            }
+            if (message.isOutgoing && !message.isDeleted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onDeleteForEveryone)
+                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteForever,
+                        contentDescription = null,
+                        tint = Color(0xFFD93025),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text("Delete for everyone", fontSize = 15.sp, color = Color(0xFFD93025))
+                }
+            }
+            if (!message.isDeleted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onDeleteForMe)
+                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = null,
+                        tint = Color(0xFFD93025),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text("Delete for me", fontSize = 15.sp, color = Color(0xFFD93025))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomableFullscreenPhotoDialog(
+    bytes: ByteArray,
+    onDismiss: () -> Unit
+) {
+    var scale by remember(bytes) { mutableFloatStateOf(1f) }
+    var offset by remember(bytes) { mutableStateOf(Offset.Zero) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .pointerInput(bytes) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1.2f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                            }
+                        }
                     )
                 }
+                .pointerInput(bytes) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                        scale = nextScale
+                        if (nextScale <= 1.01f) {
+                            offset = Offset.Zero
+                        } else {
+                            val maxX = (size.width * (nextScale - 1f)) / 2f
+                            val maxY = (size.height * (nextScale - 1f)) / 2f
+                            offset = Offset(
+                                x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                y = (offset.y + pan.y).coerceIn(-maxY, maxY)
+                            )
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            val bitmap = remember(bytes) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "Fullscreen decrypted photo",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        }
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(20.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close",
+                    tint = Color.White
+                )
             }
         }
     }

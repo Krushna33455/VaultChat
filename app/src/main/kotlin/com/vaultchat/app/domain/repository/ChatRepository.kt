@@ -46,6 +46,8 @@ interface ChatRepository {
     suspend fun syncPendingFiles(chatId: String)
     suspend fun requestFileTransfer(chatId: String, transferId: String)
     suspend fun deleteLocalFileOnly(messageId: String)
+    suspend fun deleteMessageForMe(messageId: String)
+    suspend fun deleteMessageForEveryone(messageId: String)
     suspend fun requestResendFile(chatId: String, transferId: String)
 
     suspend fun processIncomingEnvelope(
@@ -74,6 +76,12 @@ interface ChatRepository {
      * chat entry itself in the chat list.
      */
     suspend fun clearChatHistory(chatId: String)
+
+    /**
+     * Context-menu "Delete Chat": completely removes the chat row, all local messages,
+     * encrypted media files, invite room record, and relay subscription.
+     */
+    suspend fun deleteChat(chatId: String)
 
     /**
      * Step 1 (User 1): Creates a new E2EE room and returns its shareable invite link.

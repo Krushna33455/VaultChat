@@ -49,7 +49,7 @@ data class InviteRoomRecord(
 
 @Serializable
 data class InviteWireInnerPacket(
-    val kind: String, // JOIN_ACCEPT | TEXT | TYPING | RECEIPT | FILE_OFFER | SYNC_PENDING | FILE_REQUEST | FILE_ACK | FILE_RESEND_REQUEST | FILE_CACHE_EXPIRED | RTC_OFFER | RTC_ANSWER | RTC_ICE
+    val kind: String, // JOIN_ACCEPT | TEXT | TYPING | RECEIPT | FILE_OFFER | SYNC_PENDING | FILE_REQUEST | FILE_ACK | FILE_RESEND_REQUEST | FILE_CACHE_EXPIRED | DELETE_FOR_EVERYONE | RTC_OFFER | RTC_ANSWER | RTC_ICE
     val msgId: String,
     val senderId: String,
     val senderName: String = "",
@@ -129,6 +129,13 @@ class InviteLinkManager(
     fun getRoomByTopic(topic: String): InviteRoomRecord? = roomsByTopic[topic]
 
     fun isInviteChat(chatId: String): Boolean = roomsByChatId.containsKey(chatId)
+
+    fun removeRoom(chatId: String): InviteRoomRecord? = synchronized(lock) {
+        val removed = roomsByChatId.remove(chatId) ?: return@synchronized null
+        roomsByTopic.remove(removed.topic)
+        persistToDisk()
+        removed
+    }
 
     fun extractInviteLink(rawText: String): String? {
         val trimmed = rawText.trim()

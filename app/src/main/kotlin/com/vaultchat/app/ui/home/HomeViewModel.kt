@@ -198,8 +198,8 @@ class HomeViewModel(
     fun onDeleteChat(chat: Chat) {
         contextMenuChatId.value = null
         viewModelScope.launch {
-            deleteChatHistoryUseCase(chat.id)
-            snackbarMessage.value = "Chat history cleared for ${chat.peerUser.displayName}"
+            chatRepository.deleteChat(chat.id)
+            snackbarMessage.value = "Deleted chat with ${chat.peerUser.displayName}"
         }
     }
 

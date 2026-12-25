@@ -54,5 +54,8 @@ data class Message(
     val transferState: FileTransferState = FileTransferState.NONE,
     val bytesTransferred: Long = 0L,
     val lastVerifiedChunk: Int = 0,
-    val totalChunks: Int = 0
+    val totalChunks: Int = 0,
+    // WhatsApp-style deletion state
+    val isDeleted: Boolean = false,
+    val deletedByPeer: Boolean = false
 )

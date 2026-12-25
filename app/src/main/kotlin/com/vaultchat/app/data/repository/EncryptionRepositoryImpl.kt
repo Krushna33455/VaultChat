@@ -450,5 +450,20 @@ class EncryptionRepositoryImpl(
     }
 
     private fun encodeB64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
-    private fun decodeB64(value: String): ByteArray = Base64.getDecoder().decode(value)
+    private fun decodeB64(value: String): ByteArray {
+        val cleaned = value.trim()
+        if (cleaned.isEmpty()) return ByteArray(0)
+        return runCatching {
+            val isUrlSafe = cleaned.contains('_') || cleaned.contains('-')
+            if (isUrlSafe) {
+                Base64.getUrlDecoder().decode(cleaned)
+            } else {
+                Base64.getDecoder().decode(cleaned)
+            }
+        }.recoverCatching {
+            val normalized = cleaned.replace('-', '+').replace('_', '/')
+            val padded = normalized.padEnd((normalized.length + 3) / 4 * 4, '=')
+            Base64.getDecoder().decode(padded)
+        }.getOrDefault(ByteArray(0))
+    }
 }

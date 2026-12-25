@@ -24,6 +24,7 @@ import com.vaultchat.app.ui.theme.VaultChatThemeTokens
 fun ReceiptTicks(
     status: MessageStatus,
     size: Dp = 16.dp,
+    tintOverride: Color? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = VaultChatThemeTokens.colors
@@ -34,9 +35,10 @@ fun ReceiptTicks(
         MessageStatus.READ -> Icons.Rounded.DoneAll
         MessageStatus.FAILED -> Icons.Rounded.ErrorOutline
     }
-    val tint = when (status) {
-        MessageStatus.READ -> colors.readTickBlue
-        MessageStatus.FAILED -> Color(0xFFD93025)
+    val tint = when {
+        status == MessageStatus.READ -> colors.readTickBlue
+        status == MessageStatus.FAILED -> Color(0xFFD93025)
+        tintOverride != null -> tintOverride
         else -> colors.textSecondary
     }
     val description = when (status) {

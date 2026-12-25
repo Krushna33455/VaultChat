@@ -87,6 +87,9 @@ interface ChatDao {
     @Query("UPDATE chats SET lastMessageStatus = :status WHERE id = :chatId AND lastMessageSenderId = :senderId")
     suspend fun updateLastMessageStatusForSender(chatId: String, senderId: String, status: String)
 
+    @Query("DELETE FROM chats WHERE id = :chatId")
+    suspend fun deleteChatById(chatId: String): Int
+
     /**
      * Clears the chat preview and metadata while preserving the chat row itself.
      * Paired with MessageDao.deleteMessagesByChatId inside a Room transaction for "Delete Chat".

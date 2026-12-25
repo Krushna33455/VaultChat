@@ -53,5 +53,8 @@ data class MessageEntity(
     val transferState: String = "NONE",
     val bytesTransferred: Long = 0L,
     val lastVerifiedChunk: Int = 0,
-    val totalChunks: Int = 0
+    val totalChunks: Int = 0,
+    // WhatsApp-style deletion tombstone flags
+    val isDeleted: Boolean = false,
+    val deletedByPeer: Boolean = false
 )

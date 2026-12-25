@@ -70,6 +70,31 @@ interface MessageDao {
     @Query("UPDATE messages SET encryptedMediaFileName = NULL, transferState = 'DELETED_LOCAL', isFileDelivered = 0, bytesTransferred = 0, lastVerifiedChunk = 0 WHERE id = :messageId")
     suspend fun markLocalFileDeleted(messageId: String)
 
+    @Query(
+        """
+        UPDATE messages
+        SET sealedContentCiphertext = :ciphertext,
+            sealedContentIv = :iv,
+            encryptedMediaFileName = NULL,
+            isDeleted = 1,
+            deletedByPeer = :deletedByPeer,
+            isFileDelivered = 0,
+            transferState = 'NONE',
+            bytesTransferred = 0,
+            lastVerifiedChunk = 0
+        WHERE id = :messageId
+        """
+    )
+    suspend fun markMessageDeleted(
+        messageId: String,
+        ciphertext: ByteArray,
+        iv: ByteArray,
+        deletedByPeer: Boolean
+    )
+
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLatestMessageForChat(chatId: String): MessageEntity?
+
     @Query("DELETE FROM messages WHERE chatId = :chatId")
     suspend fun deleteMessagesByChatId(chatId: String): Int
 }

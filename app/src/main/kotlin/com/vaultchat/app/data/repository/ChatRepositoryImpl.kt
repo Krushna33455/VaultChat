@@ -82,6 +82,7 @@ class ChatRepositoryImpl(
     private val initMutex = Mutex()
     private var initialized = false
     private val processedInviteMsgIds = ConcurrentHashMap.newKeySet<String>()
+    private val lastSyncByChatMs = ConcurrentHashMap<String, Long>()
 
     private val p2pManager: P2pFileTransferManager? = if (appContext != null && inviteLinkManager != null) {
         P2pFileTransferManager(
@@ -265,7 +266,11 @@ class ChatRepositoryImpl(
                     ).toString(Charsets.UTF_8)
                 }.getOrDefault("[Unable to decrypt]")
 
-                val mediaFile = entity.encryptedMediaFileName?.let { mediaStore.resolveFile(it)?.name }
+                val mediaFile = if (entity.isDeleted) {
+                    null
+                } else {
+                    entity.encryptedMediaFileName?.takeIf { mediaStore.exists(it) }
+                }
                 entity.toDomain(
                     decryptedContent = plaintext,
                     resolvedMediaPath = mediaFile
@@ -453,6 +458,22 @@ class ChatRepositoryImpl(
         if (packet.senderId == room.localSenderId) return
         if (!processedInviteMsgIds.add(packet.msgId)) return
 
+        // Skip stale ephemeral signaling/sync packets replayed from relay history to avoid storms & 429s
+        val isEphemeral = packet.kind == "SYNC_PENDING" ||
+            packet.kind == "RTC_OFFER" ||
+            packet.kind == "RTC_ANSWER" ||
+            packet.kind == "RTC_ICE" ||
+            packet.kind == "TYPING" ||
+            packet.kind == "FILE_REQUEST" ||
+            packet.kind == "FILE_RESEND_REQUEST"
+        if (isEphemeral && frame.serverTimeSec > 0L) {
+            val ageSec = (System.currentTimeMillis() / 1000L) - frame.serverTimeSec
+            if (ageSec > 120L) {
+                processedInviteMsgIds.remove(packet.msgId)
+                return
+            }
+        }
+
         when (packet.kind) {
             "JOIN_ACCEPT" -> {
                 val paired = manager.acceptPeerJoin(room, packet) ?: return
@@ -622,6 +643,50 @@ class ChatRepositoryImpl(
                 processedInviteMsgIds.remove(packet.msgId)
                 p2pManager?.handleSignalPacket(room, packet)
             }
+
+            "DELETE_FOR_EVERYONE" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                handleIncomingDeleteForEveryone(room, packet)
+            }
+        }
+    }
+
+    private suspend fun handleIncomingDeleteForEveryone(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
+        val target = when {
+            packet.receiptTargetMsgId.isNotBlank() -> messageDao.getMessageById(packet.receiptTargetMsgId)
+            packet.transferId.isNotBlank() -> messageDao.getMessageByTransferId(packet.transferId)
+            else -> null
+        } ?: packet.transferId.takeIf { it.isNotBlank() }?.let { messageDao.getMessageByTransferId(it) }
+        ?: return
+        // Only the original sender may delete their own message for everyone
+        if (target.isOutgoing) return
+        applyLocalMessageDeletion(target, deletedByPeer = true)
+    }
+
+    private suspend fun applyLocalMessageDeletion(entity: MessageEntity, deletedByPeer: Boolean) {
+        val label = if (deletedByPeer) "This message was deleted" else "You deleted this message"
+        entity.encryptedMediaFileName?.let { mediaStore.deleteMedia(it) }
+        entity.transferId?.let { p2pManager?.clearTransferState(it) }
+        val (sealedCt, sealedIv) = encryptionRepository.sealForStorage(label.toByteArray(Charsets.UTF_8))
+        messageDao.markMessageDeleted(
+            messageId = entity.id,
+            ciphertext = sealedCt,
+            iv = sealedIv,
+            deletedByPeer = deletedByPeer
+        )
+        val latest = messageDao.getLatestMessageForChat(entity.chatId)
+        if (latest?.id == entity.id) {
+            val chat = chatDao.getChatById(entity.chatId)
+            chatDao.updateLastMessage(
+                chatId = entity.chatId,
+                ciphertext = sealedCt,
+                iv = sealedIv,
+                timestamp = entity.timestamp,
+                senderId = entity.senderId,
+                type = MessageType.TEXT.name,
+                status = entity.status,
+                unreadCount = chat?.unreadCount ?: 0
+            )
         }
     }
 
@@ -638,9 +703,13 @@ class ChatRepositoryImpl(
         val totalChunks = packet.totalChunks.coerceAtLeast(1)
 
         if (existing != null) {
+            if (existing.isDeleted) return
             if (existing.isFileDelivered) {
-                // Sender may have missed our earlier FILE_ACK — re-acknowledge cleanly
-                sendFileAck(activeRoom, tid, existing.fileSizeBytes)
+                // Only re-ack recent offers so reopening the app doesn't spam ntfy.sh with old ACKs
+                val nowSec = System.currentTimeMillis() / 1000L
+                if (nowSec - (packet.ts / 1000L) <= 300L) {
+                    sendFileAck(activeRoom, tid, existing.fileSizeBytes)
+                }
                 return
             }
             if (existing.transferState == FileTransferState.DELETED_LOCAL.name) {
@@ -652,7 +721,7 @@ class ChatRepositoryImpl(
             return
         }
 
-        val displayContent = packet.body.ifBlank { packet.fileName }
+        val displayContent = packet.body.trim()
         val previewLabel = mediaPreviewLabel(type, packet.fileName, displayContent)
         val (sealedContent, contentIv) = encryptionRepository.sealForStorage(
             displayContent.toByteArray(Charsets.UTF_8)
@@ -721,6 +790,7 @@ class ChatRepositoryImpl(
         val activeRoom = manager.getRoomByChatId(room.chatId) ?: room
         val pendingOutgoing = messageDao.getPendingOutgoingFilesForChat(activeRoom.chatId)
         for (entity in pendingOutgoing) {
+            if (entity.isDeleted) continue
             val tid = entity.transferId ?: continue
             val mediaFile = entity.encryptedMediaFileName
             if (mediaFile == null || !mediaStore.exists(mediaFile)) {
@@ -736,6 +806,10 @@ class ChatRepositoryImpl(
     private suspend fun handleIncomingFileRequest(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
         val tid = packet.transferId.ifBlank { return }
         val entity = messageDao.getMessageByTransferId(tid) ?: return
+        if (entity.isDeleted) {
+            sendFileCacheExpired(room, tid)
+            return
+        }
         val mediaFile = entity.encryptedMediaFileName
         if (mediaFile == null || !mediaStore.exists(mediaFile)) {
             messageDao.updateFileTransferState(tid, FileTransferState.CACHE_EXPIRED.name)
@@ -763,6 +837,10 @@ class ChatRepositoryImpl(
     private suspend fun handleIncomingFileResendRequest(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
         val tid = packet.transferId.ifBlank { return }
         val entity = messageDao.getMessageByTransferId(tid) ?: run {
+            sendFileCacheExpired(room, tid)
+            return
+        }
+        if (entity.isDeleted) {
             sendFileCacheExpired(room, tid)
             return
         }
@@ -1219,6 +1297,11 @@ class ChatRepositoryImpl(
     override suspend fun syncPendingFiles(chatId: String) {
         val manager = inviteLinkManager ?: return
         val room = manager.getRoomByChatId(chatId) ?: return
+        val now = System.currentTimeMillis()
+        val prev = lastSyncByChatMs[chatId] ?: 0L
+        if (now - prev < 30_000L) return
+        lastSyncByChatMs[chatId] = now
+
         // 1) Ask peer for any undelivered outgoing files they are holding
         val syncPacket = InviteWireInnerPacket(
             kind = "SYNC_PENDING",
@@ -1295,6 +1378,32 @@ class ChatRepositoryImpl(
         entity.encryptedMediaFileName?.let { mediaStore.deleteMedia(it) }
         entity.transferId?.let { p2pManager?.clearTransferState(it) }
         messageDao.markLocalFileDeleted(messageId)
+    }
+
+    override suspend fun deleteMessageForMe(messageId: String) {
+        val entity = messageDao.getMessageById(messageId) ?: return
+        applyLocalMessageDeletion(entity, deletedByPeer = false)
+    }
+
+    override suspend fun deleteMessageForEveryone(messageId: String) {
+        val entity = messageDao.getMessageById(messageId) ?: return
+        if (!entity.isOutgoing) {
+            applyLocalMessageDeletion(entity, deletedByPeer = false)
+            return
+        }
+        applyLocalMessageDeletion(entity, deletedByPeer = false)
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(entity.chatId) ?: return
+        val deletePacket = InviteWireInnerPacket(
+            kind = "DELETE_FOR_EVERYONE",
+            msgId = "del_${entity.id}_${System.currentTimeMillis()}",
+            senderId = room.localSenderId,
+            receiptTargetMsgId = entity.id,
+            transferId = entity.transferId.orEmpty(),
+            ts = System.currentTimeMillis()
+        )
+        val blob = manager.encryptWirePacket(room, deletePacket)
+        inviteRelayClient?.publish(room.topic, blob)
     }
 
     override suspend fun requestResendFile(chatId: String, transferId: String) {
@@ -1578,6 +1687,22 @@ class ChatRepositoryImpl(
         database.withTransaction {
             messageDao.deleteMessagesByChatId(chatId)
             chatDao.clearChatContentKeepRow(chatId)
+        }
+        encryptionRepository.clearSkippedKeys(chatId)
+        mediaStore.deleteAllMedia(mediaFilesToDelete)
+        notifier.cancelChatNotification(chatId)
+    }
+
+    override suspend fun deleteChat(chatId: String) {
+        val messages = messageDao.getMessagesByChat(chatId)
+        val mediaFilesToDelete = messages.mapNotNull { it.encryptedMediaFileName }
+        messages.mapNotNull { it.transferId }.forEach { p2pManager?.clearTransferState(it) }
+        val removedRoom = inviteLinkManager?.removeRoom(chatId)
+        removedRoom?.let { inviteRelayClient?.unsubscribe(it.topic) }
+        lastSyncByChatMs.remove(chatId)
+        database.withTransaction {
+            messageDao.deleteMessagesByChatId(chatId)
+            chatDao.deleteChatById(chatId)
         }
         encryptionRepository.clearSkippedKeys(chatId)
         mediaStore.deleteAllMedia(mediaFilesToDelete)

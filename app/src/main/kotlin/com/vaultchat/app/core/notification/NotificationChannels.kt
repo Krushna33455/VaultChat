@@ -15,6 +15,7 @@ import com.vaultchat.app.R
 object NotificationChannels {
     const val CHANNEL_MESSAGES_ID = "vaultchat_messages"
     const val CHANNEL_SECURITY_ID = "vaultchat_security"
+    const val CHANNEL_RELAY_ID = "vaultchat_relay"
 
     /**
      * Distinct double-pulse WhatsApp-style vibration pattern: delay 0ms, buzz 250ms, pause 120ms, buzz 250ms.
@@ -62,8 +63,22 @@ object NotificationChannels {
                 lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             }
 
+            val relayChannel = NotificationChannel(
+                CHANNEL_RELAY_ID,
+                "Background Message Relay",
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                description = "Keeps end-to-end encrypted messaging connected when the app is closed."
+                setShowBadge(false)
+                enableVibration(false)
+                enableLights(false)
+                setSound(null, null)
+                lockscreenVisibility = NotificationCompat.VISIBILITY_SECRET
+            }
+
             manager.createNotificationChannel(messageChannel)
             manager.createNotificationChannel(securityChannel)
+            manager.createNotificationChannel(relayChannel)
         }
     }
 }

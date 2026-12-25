@@ -97,5 +97,7 @@ fun MessageEntity.toDomain(
         .getOrDefault(FileTransferState.NONE),
     bytesTransferred = bytesTransferred,
     lastVerifiedChunk = lastVerifiedChunk,
-    totalChunks = totalChunks
+    totalChunks = totalChunks,
+    isDeleted = isDeleted,
+    deletedByPeer = deletedByPeer
 )

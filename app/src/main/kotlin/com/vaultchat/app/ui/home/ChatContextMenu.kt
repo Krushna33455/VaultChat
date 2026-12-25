@@ -37,7 +37,7 @@ import com.vaultchat.app.ui.theme.VaultDangerRed
  * Long-press context menu for any conversation in the main chat list:
  * - Archive / Unarchive
  * - Mute / Unmute
- * - Delete Chat (clears all local message history immediately, keeping the chat entry)
+ * - Delete Chat (completely removes chat, message history, media, and invite relay subscription)
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -113,7 +113,7 @@ fun ChatContextMenuSheet(
             ContextActionRow(
                 icon = Icons.Outlined.DeleteOutline,
                 label = "Delete Chat",
-                subtitle = "Clear all local message history and keep this chat entry",
+                subtitle = "Permanently delete this chat and its encrypted history",
                 tint = VaultDangerRed,
                 onClick = onDeleteChat
             )

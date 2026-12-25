@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.vaultchat.app.core.notification.MessageRelayService
 import com.vaultchat.app.core.notification.VaultChatNotifier
 import com.vaultchat.app.ui.navigation.VaultChatNavHost
 import com.vaultchat.app.ui.theme.VaultChatTheme
@@ -37,6 +38,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
         handleIntent(intent)
+        MessageRelayService.start(this)
 
         val container = (application as VaultChatApplication).container
         setContent {
@@ -49,6 +51,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        MessageRelayService.start(this)
     }
 
     override fun onNewIntent(intent: Intent) {
