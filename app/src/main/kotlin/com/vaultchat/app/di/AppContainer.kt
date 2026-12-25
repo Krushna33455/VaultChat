@@ -12,6 +12,7 @@ import com.vaultchat.app.core.media.AndroidEncryptedMediaStore
 import com.vaultchat.app.core.media.EncryptedMediaStore
 import com.vaultchat.app.core.notification.MessageAlertNotifier
 import com.vaultchat.app.core.notification.VaultChatNotifier
+import com.vaultchat.app.core.p2p.P2pFileTransferManager
 import com.vaultchat.app.data.local.VaultChatDatabase
 import com.vaultchat.app.data.remote.DemoLoopbackTransport
 import com.vaultchat.app.data.remote.InviteRelayClient
@@ -98,6 +99,7 @@ class AppContainer(context: Context) {
     }
 
     val chatRepository: ChatRepository = ChatRepositoryImpl(
+        appContext = appContext,
         database = database,
         chatDao = database.chatDao(),
         messageDao = database.messageDao(),
@@ -109,7 +111,8 @@ class AppContainer(context: Context) {
         notifier = notifier,
         demoSeeder = demoSeeder,
         inviteLinkManager = inviteLinkManager,
-        inviteRelayClient = inviteRelayClient
+        inviteRelayClient = inviteRelayClient,
+        aesGcmCipher = aesGcmCipher
     )
 
     val observeChatsUseCase = ObserveChatsUseCase(chatRepository)

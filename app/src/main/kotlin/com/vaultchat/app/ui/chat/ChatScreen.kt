@@ -1,14 +1,19 @@
 package com.vaultchat.app.ui.chat
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -56,6 +61,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,6 +102,7 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = VaultChatThemeTokens.colors
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
     var menuExpanded by remember { mutableStateOf(false) }
@@ -125,6 +132,34 @@ fun ChatScreen(
                 val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
                 viewModel.onSendImage(bytes, mime, caption = "")
             }
+        }
+    }
+
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+            val name = resolveDisplayName(context, uri) ?: "video_${System.currentTimeMillis()}.mp4"
+            viewModel.onSendVideo(
+                inputStreamProvider = { context.contentResolver.openInputStream(uri) },
+                fileName = name,
+                mimeType = mime
+            )
+        }
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+            val name = resolveDisplayName(context, uri) ?: "file_${System.currentTimeMillis()}"
+            viewModel.onSendFile(
+                inputStreamProvider = { context.contentResolver.openInputStream(uri) },
+                fileName = name,
+                mimeType = mime
+            )
         }
     }
 
@@ -295,6 +330,13 @@ fun ChatScreen(
                                 }
                             )
                             DropdownMenuItem(
+                                text = { Text("Sync pending files") },
+                                onClick = {
+                                    menuExpanded = false
+                                    viewModel.onSyncPendingFiles()
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Clear chat") },
                                 onClick = {
                                     menuExpanded = false
@@ -363,6 +405,31 @@ fun ChatScreen(
                             message = message,
                             mediaBytesProvider = { path -> viewModel.loadDecryptedMedia(path) },
                             onImageClick = { path -> viewModel.onOpenFullscreenImage(path) },
+                            onOpenMediaClick = { targetMsg ->
+                                val path = targetMsg.mediaPath ?: return@MessageBubble
+                                coroutineScope.launch {
+                                    val exported = viewModel.exportDecryptedToTempFile(
+                                        cacheDir = context.cacheDir,
+                                        mediaFileName = path,
+                                        displayName = targetMsg.originalFileName
+                                    ) ?: return@launch
+                                    runCatching {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            exported
+                                        )
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(uri, targetMsg.mediaMimeType ?: "*/*")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "Open encrypted file"))
+                                    }
+                                }
+                            },
+                            onReceiveOrResumeClick = { tid -> viewModel.onReceiveOrResumeFile(tid) },
+                            onRequestResendClick = { tid -> viewModel.onRequestResendFile(tid) },
+                            onDeleteLocalCopyClick = { targetMsg -> viewModel.onDeleteLocalFile(targetMsg) },
                             onBubbleClick = { viewModel.onInspectMessage(message) }
                         )
                     }
@@ -426,6 +493,16 @@ fun ChatScreen(
                 galleryPickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
+            },
+            onPickVideo = {
+                viewModel.onShowAttachmentSheet(false)
+                videoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                )
+            },
+            onPickDocument = {
+                viewModel.onShowAttachmentSheet(false)
+                documentPickerLauncher.launch(arrayOf("*/*"))
             },
             onSendVoiceNoteQuick = {
                 viewModel.onShowAttachmentSheet(false)
@@ -633,6 +710,31 @@ private fun MessageCryptoInfoDialog(
                     fontSize = 11.5.sp,
                     color = colors.textSecondary
                 )
+                if (message.transferId != null) {
+                    Text(
+                        text = "P2P State: ${message.transferState.name} (delivered=${message.isFileDelivered})",
+                        fontSize = 11.5.sp,
+                        color = colors.textSecondary
+                    )
+                    Text(
+                        text = "File: ${message.originalFileName ?: "-"} (${formatFileSize(message.fileSizeBytes)})",
+                        fontSize = 11.5.sp,
+                        color = colors.textSecondary
+                    )
+                    if (!message.sha256Hex.isNullOrBlank()) {
+                        Text(
+                            text = "SHA-256: ${message.sha256Hex.take(24)}...",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = colors.textSecondary
+                        )
+                    }
+                    Text(
+                        text = "Chunks: ${message.lastVerifiedChunk}/${message.totalChunks}",
+                        fontSize = 11.5.sp,
+                        color = colors.textSecondary
+                    )
+                }
             }
         },
         confirmButton = {
@@ -648,6 +750,14 @@ private fun isSameDay(a: Long, b: Long): Boolean {
     val c2 = Calendar.getInstance().apply { timeInMillis = b }
     return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
         c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
+}
+
+private fun resolveDisplayName(context: android.content.Context, uri: Uri): String? {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
 }
 
 private fun createSampleEncryptedImageBytes(): ByteArray {

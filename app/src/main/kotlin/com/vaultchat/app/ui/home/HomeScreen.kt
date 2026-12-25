@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Mic
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.Link
@@ -627,6 +629,22 @@ private fun ChatListRow(
                         if (chat.lastMessageType == MessageType.IMAGE) {
                             Icon(
                                 imageVector = Icons.Outlined.PhotoCamera,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        } else if (chat.lastMessageType == MessageType.VIDEO) {
+                            Icon(
+                                imageVector = Icons.Outlined.Videocam,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        } else if (chat.lastMessageType == MessageType.FILE) {
+                            Icon(
+                                imageVector = Icons.Outlined.AttachFile,
                                 contentDescription = null,
                                 tint = colors.textSecondary,
                                 modifier = Modifier.size(15.dp)

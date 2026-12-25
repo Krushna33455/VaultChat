@@ -28,6 +28,10 @@
 -keep class com.vaultchat.app.core.notification.VaultChatMessagingService { *; }
 -keep class com.vaultchat.app.core.notification.NotificationActionReceiver { *; }
 
+# WebRTC native JNI callbacks
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
+
 # Retrofit / OkHttp / Coroutines warnings
 -dontwarn okhttp3.**
 -dontwarn okio.**

@@ -3,7 +3,9 @@ package com.vaultchat.app.domain.model
 enum class MessageType {
     TEXT,
     IMAGE,
-    VOICE_NOTE
+    VIDEO,
+    VOICE_NOTE,
+    FILE
 }
 
 enum class MessageStatus {
@@ -12,6 +14,17 @@ enum class MessageStatus {
     DELIVERED,
     READ,
     FAILED
+}
+
+enum class FileTransferState {
+    NONE,
+    PENDING,
+    WAITING_FOR_PEER,
+    TRANSFERRING,
+    DELIVERED,
+    FAILED,
+    DELETED_LOCAL,
+    CACHE_EXPIRED
 }
 
 data class Message(
@@ -31,5 +44,15 @@ data class Message(
     val ivPreviewHex: String = "",
     val ratchetIndex: Int = 0,
     val dhRatchetStep: Int = 0,
-    val keyExchangeMode: String = "X3DH-ECDH-P256 + RSA-3072-OAEP + HKDF-SHA256"
+    val keyExchangeMode: String = "X3DH-ECDH-P256 + RSA-3072-OAEP + HKDF-SHA256",
+    // Direct P2P file transfer metadata
+    val transferId: String? = null,
+    val originalFileName: String? = null,
+    val fileSizeBytes: Long = 0L,
+    val sha256Hex: String? = null,
+    val isFileDelivered: Boolean = false,
+    val transferState: FileTransferState = FileTransferState.NONE,
+    val bytesTransferred: Long = 0L,
+    val lastVerifiedChunk: Int = 0,
+    val totalChunks: Int = 0
 )

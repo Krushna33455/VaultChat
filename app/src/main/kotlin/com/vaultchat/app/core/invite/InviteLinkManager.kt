@@ -49,7 +49,7 @@ data class InviteRoomRecord(
 
 @Serializable
 data class InviteWireInnerPacket(
-    val kind: String, // JOIN_ACCEPT | TEXT | TYPING | RECEIPT
+    val kind: String, // JOIN_ACCEPT | TEXT | TYPING | RECEIPT | FILE_OFFER | SYNC_PENDING | FILE_REQUEST | FILE_ACK | FILE_RESEND_REQUEST | FILE_CACHE_EXPIRED | RTC_OFFER | RTC_ANSWER | RTC_ICE
     val msgId: String,
     val senderId: String,
     val senderName: String = "",
@@ -59,7 +59,21 @@ data class InviteWireInnerPacket(
     val receiptTargetMsgId: String = "",
     val receiptStatus: String = "",
     val seq: Int = 0,
-    val ts: Long = System.currentTimeMillis()
+    val ts: Long = System.currentTimeMillis(),
+    // P2P file transfer & WebRTC signaling metadata (never contains file bytes!)
+    val transferId: String = "",
+    val mediaType: String = "",
+    val fileName: String = "",
+    val mimeType: String = "",
+    val fileSize: Long = 0L,
+    val sha256: String = "",
+    val chunkSize: Int = 0,
+    val chunkIndex: Int = 0,
+    val totalChunks: Int = 0,
+    val durationMs: Long = 0L,
+    val waveformCsv: String = "",
+    val sdpOrIce: String = "",
+    val sessionNonce: String = ""
 )
 
 data class GeneratedInvite(
@@ -94,6 +108,7 @@ class InviteLinkManager(
         private val HANDSHAKE_INFO = "VaultChat_InviteHandshake_v1".toByteArray(Charsets.UTF_8)
         private val ROOT_INFO = "VaultChat_InviteRoot_v1".toByteArray(Charsets.UTF_8)
         private val MSG_INFO_PREFIX = "VaultChat_InviteMsg_v1|".toByteArray(Charsets.UTF_8)
+        private val P2P_FILE_INFO_PREFIX = "VaultChat_P2pFile_v1|".toByteArray(Charsets.UTF_8)
     }
 
     private val secureRandom = SecureRandom()
@@ -391,6 +406,22 @@ class InviteLinkManager(
             HkdfSha256.deriveKey(salt = null, ikm = root, info = info, outputLength = 32)
         } finally {
             HkdfSha256.zeroize(root)
+        }
+    }
+
+    /**
+     * Derives a dedicated 256-bit AES-GCM key strictly for encrypting/decrypting chunks
+     * of a single direct P2P WebRTC file transfer (on top of WebRTC DTLS).
+     */
+    fun deriveP2pFileKey(room: InviteRoomRecord, transferId: String): ByteArray {
+        val secretBase64 = room.sharedRootKeyBase64 ?: room.roomKeyBase64
+        val secret = b64UrlDec.decode(secretBase64)
+        val salt = transferId.toByteArray(Charsets.UTF_8)
+        val info = P2P_FILE_INFO_PREFIX + room.roomId.toByteArray(Charsets.UTF_8)
+        return try {
+            HkdfSha256.deriveKey(salt = salt, ikm = secret, info = info, outputLength = 32)
+        } finally {
+            HkdfSha256.zeroize(secret)
         }
     }
 

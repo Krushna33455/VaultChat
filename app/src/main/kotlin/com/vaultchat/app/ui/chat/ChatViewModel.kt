@@ -13,6 +13,7 @@ import com.vaultchat.app.domain.usecase.MarkChatReadUseCase
 import com.vaultchat.app.domain.usecase.ObserveMessagesUseCase
 import com.vaultchat.app.domain.usecase.SendMessageUseCase
 import com.vaultchat.app.domain.usecase.ToggleMuteChatUseCase
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +22,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.InputStream
 
 class ChatViewModel(
     private val chatId: String,
@@ -109,6 +113,7 @@ class ChatViewModel(
         viewModelScope.launch {
             chatRepository.ensureInitialized()
             markChatReadUseCase(chatId)
+            chatRepository.syncPendingFiles(chatId)
         }
     }
 
@@ -145,12 +150,105 @@ class ChatViewModel(
         viewModelScope.launch {
             runCatching {
                 sendMessageUseCase.sendImage(chatId, imageBytes, mimeType, caption)
-                snackbarMessage.value = "Encrypted photo sent"
+                snackbarMessage.value = "Photo encrypted & queued for P2P delivery"
             }.onFailure {
                 snackbarMessage.value = "Failed to send image: ${it.message}"
             }
         }
     }
+
+    fun onSendVideo(
+        inputStreamProvider: () -> InputStream?,
+        fileName: String,
+        mimeType: String = "video/mp4",
+        durationMs: Long = 0L,
+        caption: String = ""
+    ) {
+        isAttachmentSheetVisible.value = false
+        viewModelScope.launch {
+            snackbarMessage.value = "Encrypting video locally..."
+            runCatching {
+                sendMessageUseCase.sendVideo(chatId, inputStreamProvider, fileName, mimeType, durationMs, caption)
+                snackbarMessage.value = "Video encrypted & offered via P2P"
+            }.onFailure {
+                snackbarMessage.value = "Failed to send video: ${it.message}"
+            }
+        }
+    }
+
+    fun onSendFile(
+        inputStreamProvider: () -> InputStream?,
+        fileName: String,
+        mimeType: String = "application/octet-stream",
+        caption: String = ""
+    ) {
+        isAttachmentSheetVisible.value = false
+        viewModelScope.launch {
+            snackbarMessage.value = "Encrypting file locally..."
+            runCatching {
+                sendMessageUseCase.sendFile(chatId, inputStreamProvider, fileName, mimeType, caption)
+                snackbarMessage.value = "File encrypted & offered via P2P"
+            }.onFailure {
+                snackbarMessage.value = "Failed to send file: ${it.message}"
+            }
+        }
+    }
+
+    fun onSyncPendingFiles() {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.syncPendingFiles(chatId)
+                snackbarMessage.value = "Syncing pending P2P files..."
+            }.onFailure {
+                snackbarMessage.value = "Sync failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onReceiveOrResumeFile(transferId: String) {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.requestFileTransfer(chatId, transferId)
+                snackbarMessage.value = "Connecting directly via WebRTC P2P..."
+            }.onFailure {
+                snackbarMessage.value = "Transfer request failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onDeleteLocalFile(message: Message) {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.deleteLocalFileOnly(message.id)
+                snackbarMessage.value = "Local encrypted copy deleted"
+            }.onFailure {
+                snackbarMessage.value = "Delete failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onRequestResendFile(transferId: String) {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.requestResendFile(chatId, transferId)
+                snackbarMessage.value = "Asked sender to re-send cached file"
+            }.onFailure {
+                snackbarMessage.value = "Resend request failed: ${it.message}"
+            }
+        }
+    }
+
+    suspend fun exportDecryptedToTempFile(cacheDir: File, mediaFileName: String, displayName: String?): File? =
+        withContext(Dispatchers.IO) {
+            val capturesDir = File(cacheDir, "captures").apply { mkdirs() }
+            val ext = mediaFileName.removeSuffix(".enc").substringAfterLast('.', "bin")
+            val safeBase = (displayName ?: "vaultchat_file")
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .take(48)
+            val targetName = if (safeBase.contains('.')) safeBase else "$safeBase.$ext"
+            val target = File(capturesDir, targetName)
+            if (mediaStore.writeDecryptedToFile(mediaFileName, target)) target else null
+        }
 
     fun onStartVoiceRecording() {
         isRecordingVoice.value = true

@@ -129,6 +129,7 @@ dependencies {
 
     implementation(libs.firebase.messaging.ktx)
     implementation(libs.coil.compose)
+    implementation(libs.stream.webrtc.android)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

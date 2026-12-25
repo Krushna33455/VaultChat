@@ -229,6 +229,8 @@ class DemoDataSeeder(
                 mediaMimeType = when (type) {
                     MessageType.VOICE_NOTE -> "audio/mp4"
                     MessageType.IMAGE -> "image/png"
+                    MessageType.VIDEO -> "video/mp4"
+                    MessageType.FILE -> "application/octet-stream"
                     MessageType.TEXT -> null
                 },
                 mediaDurationMs = durationMs,

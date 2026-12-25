@@ -18,6 +18,15 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :messageId LIMIT 1")
     suspend fun getMessageById(messageId: String): MessageEntity?
 
+    @Query("SELECT * FROM messages WHERE transferId = :transferId LIMIT 1")
+    suspend fun getMessageByTransferId(transferId: String): MessageEntity?
+
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND isOutgoing = 1 AND transferId IS NOT NULL AND isFileDelivered = 0 ORDER BY timestamp ASC")
+    suspend fun getPendingOutgoingFilesForChat(chatId: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND isOutgoing = 0 AND transferId IS NOT NULL AND isFileDelivered = 0 AND transferState NOT IN ('DELETED_LOCAL', 'CACHE_EXPIRED') ORDER BY timestamp ASC")
+    suspend fun getPendingIncomingFilesForChat(chatId: String): List<MessageEntity>
+
     @Query("SELECT encryptedMediaFileName FROM messages WHERE chatId = :chatId AND encryptedMediaFileName IS NOT NULL")
     suspend fun getMediaFileNamesForChat(chatId: String): List<String>
 
@@ -38,6 +47,28 @@ interface MessageDao {
 
     @Query("UPDATE messages SET status = 'READ' WHERE chatId = :chatId AND isOutgoing = 0 AND status != 'READ'")
     suspend fun markIncomingMessagesRead(chatId: String)
+
+    @Query("UPDATE messages SET transferState = :state, bytesTransferred = :bytesTransferred, lastVerifiedChunk = :lastVerifiedChunk WHERE transferId = :transferId")
+    suspend fun updateFileTransferProgress(
+        transferId: String,
+        state: String,
+        bytesTransferred: Long,
+        lastVerifiedChunk: Int
+    )
+
+    @Query("UPDATE messages SET transferState = :state WHERE transferId = :transferId")
+    suspend fun updateFileTransferState(transferId: String, state: String)
+
+    @Query("UPDATE messages SET isFileDelivered = 1, transferState = 'DELIVERED', status = CASE WHEN status = 'READ' THEN 'READ' ELSE 'DELIVERED' END, encryptedMediaFileName = COALESCE(:mediaFileName, encryptedMediaFileName), bytesTransferred = :bytesTransferred, lastVerifiedChunk = :lastVerifiedChunk WHERE transferId = :transferId")
+    suspend fun markFileDelivered(
+        transferId: String,
+        mediaFileName: String?,
+        bytesTransferred: Long,
+        lastVerifiedChunk: Int
+    )
+
+    @Query("UPDATE messages SET encryptedMediaFileName = NULL, transferState = 'DELETED_LOCAL', isFileDelivered = 0, bytesTransferred = 0, lastVerifiedChunk = 0 WHERE id = :messageId")
+    suspend fun markLocalFileDeleted(messageId: String)
 
     @Query("DELETE FROM messages WHERE chatId = :chatId")
     suspend fun deleteMessagesByChatId(chatId: String): Int

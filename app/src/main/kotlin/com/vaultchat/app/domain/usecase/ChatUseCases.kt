@@ -27,6 +27,23 @@ class SendMessageUseCase(private val chatRepository: ChatRepository) {
         waveformSamples: List<Float>,
         mimeType: String = "audio/mp4"
     ): Message = chatRepository.sendVoiceNoteMessage(chatId, audioBytes, durationMs, waveformSamples, mimeType)
+
+    suspend fun sendVideo(
+        chatId: String,
+        inputStreamProvider: () -> java.io.InputStream?,
+        fileName: String,
+        mimeType: String = "video/mp4",
+        durationMs: Long = 0L,
+        caption: String = ""
+    ): Message = chatRepository.sendVideoMessage(chatId, inputStreamProvider, fileName, mimeType, durationMs, caption)
+
+    suspend fun sendFile(
+        chatId: String,
+        inputStreamProvider: () -> java.io.InputStream?,
+        fileName: String,
+        mimeType: String = "application/octet-stream",
+        caption: String = ""
+    ): Message = chatRepository.sendFileMessage(chatId, inputStreamProvider, fileName, mimeType, caption)
 }
 
 /**

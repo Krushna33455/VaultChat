@@ -1,11 +1,18 @@
 package com.vaultchat.app.data.repository
 
+import android.content.Context
 import androidx.room.withTransaction
+import com.vaultchat.app.core.crypto.AesGcmCipher
 import com.vaultchat.app.core.crypto.RatchetSessionState
 import com.vaultchat.app.core.invite.InviteLinkManager
+import com.vaultchat.app.core.invite.InviteRoomRecord
 import com.vaultchat.app.core.invite.InviteWireInnerPacket
 import com.vaultchat.app.core.media.EncryptedMediaStore
 import com.vaultchat.app.core.notification.MessageAlertNotifier
+import com.vaultchat.app.core.p2p.IncomingFileSpec
+import com.vaultchat.app.core.p2p.OutgoingFileSpec
+import com.vaultchat.app.core.p2p.P2pFileTransferManager
+import com.vaultchat.app.core.p2p.P2pTransferCallbacks
 import com.vaultchat.app.data.local.VaultChatDatabase
 import com.vaultchat.app.data.local.dao.ChatDao
 import com.vaultchat.app.data.local.dao.MessageDao
@@ -24,6 +31,7 @@ import com.vaultchat.app.data.remote.dto.EncryptedMessageEnvelopeDto
 import com.vaultchat.app.data.remote.dto.ReceiptAckDto
 import com.vaultchat.app.data.seed.DemoDataSeeder
 import com.vaultchat.app.domain.model.Chat
+import com.vaultchat.app.domain.model.FileTransferState
 import com.vaultchat.app.domain.model.Message
 import com.vaultchat.app.domain.model.MessageStatus
 import com.vaultchat.app.domain.model.MessageType
@@ -33,11 +41,15 @@ import com.vaultchat.app.domain.repository.UserRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
@@ -45,10 +57,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Single source of truth for chats and encrypted messages — supports BOTH:
- * 1) Real-time 2-phone Invite-Link E2EE chats over an opaque zero-knowledge relay (`InviteLinkManager` + `InviteRelayClient`).
+ * 1) Real-time 2-phone Invite-Link E2EE chats over an opaque zero-knowledge relay (`InviteLinkManager` + `InviteRelayClient`)
+ *    plus direct app-to-app WebRTC DataChannel file/image/video/voice transfer (`P2pFileTransferManager`).
  * 2) Built-in local demo / backend Double Ratchet X3DH conversations.
  */
 class ChatRepositoryImpl(
+    private val appContext: Context? = null,
     private val database: VaultChatDatabase,
     private val chatDao: ChatDao,
     private val messageDao: MessageDao,
@@ -60,13 +74,101 @@ class ChatRepositoryImpl(
     private val notifier: MessageAlertNotifier,
     private val demoSeeder: DemoDataSeeder? = null,
     private val inviteLinkManager: InviteLinkManager? = null,
-    private val inviteRelayClient: InviteRelayClient? = null
+    private val inviteRelayClient: InviteRelayClient? = null,
+    private val aesGcmCipher: AesGcmCipher = AesGcmCipher()
 ) : ChatRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initMutex = Mutex()
     private var initialized = false
     private val processedInviteMsgIds = ConcurrentHashMap.newKeySet<String>()
+
+    private val p2pManager: P2pFileTransferManager? = if (appContext != null && inviteLinkManager != null) {
+        P2pFileTransferManager(
+            context = appContext,
+            mediaStore = mediaStore,
+            inviteLinkManager = inviteLinkManager,
+            aesGcmCipher = aesGcmCipher,
+            callbacks = object : P2pTransferCallbacks {
+                override suspend fun sendSignalPacket(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
+                    val blob = inviteLinkManager.encryptWirePacket(room, packet)
+                    inviteRelayClient?.publish(room.topic, blob)
+                }
+
+                override suspend fun onProgress(
+                    chatId: String,
+                    transferId: String,
+                    bytesTransferred: Long,
+                    lastVerifiedChunk: Int,
+                    isSending: Boolean
+                ) {
+                    messageDao.updateFileTransferProgress(
+                        transferId = transferId,
+                        state = FileTransferState.TRANSFERRING.name,
+                        bytesTransferred = bytesTransferred,
+                        lastVerifiedChunk = lastVerifiedChunk
+                    )
+                }
+
+                override suspend fun onIncomingFileVerified(
+                    chatId: String,
+                    transferId: String,
+                    encryptedFileName: String,
+                    totalBytes: Long,
+                    totalChunks: Int
+                ) {
+                    val existing = messageDao.getMessageByTransferId(transferId)
+                    messageDao.markFileDelivered(
+                        transferId = transferId,
+                        mediaFileName = encryptedFileName,
+                        bytesTransferred = totalBytes,
+                        lastVerifiedChunk = totalChunks
+                    )
+                    if (existing != null) {
+                        val room = inviteLinkManager.getRoomByChatId(chatId)
+                        if (room != null) {
+                            val ack = InviteWireInnerPacket(
+                                kind = "FILE_ACK",
+                                msgId = "fack_${transferId}_${System.currentTimeMillis()}",
+                                senderId = room.localSenderId,
+                                transferId = transferId,
+                                fileSize = totalBytes,
+                                ts = System.currentTimeMillis()
+                            )
+                            val blob = inviteLinkManager.encryptWirePacket(room, ack)
+                            inviteRelayClient?.publish(room.topic, blob)
+                        }
+                    }
+                }
+
+                override suspend fun onOutgoingTransferComplete(
+                    chatId: String,
+                    transferId: String,
+                    bytesSent: Long,
+                    lastChunk: Int
+                ) {
+                    // Keep isFileDelivered = false until receiver verifies SHA-256 and returns FILE_ACK!
+                    messageDao.updateFileTransferProgress(
+                        transferId = transferId,
+                        state = FileTransferState.WAITING_FOR_PEER.name,
+                        bytesTransferred = bytesSent,
+                        lastVerifiedChunk = lastChunk
+                    )
+                }
+
+                override suspend fun onTransferError(chatId: String, transferId: String, reason: String) {
+                    val state = if (reason.contains("CACHE_MISSING", ignoreCase = true)) {
+                        FileTransferState.CACHE_EXPIRED.name
+                    } else {
+                        FileTransferState.FAILED.name
+                    }
+                    messageDao.updateFileTransferState(transferId, state)
+                }
+            }
+        )
+    } else {
+        null
+    }
 
     init {
         scope.launch {
@@ -98,6 +200,12 @@ class ChatRepositoryImpl(
             scope.launch {
                 relay.incoming.collect { frame ->
                     runCatching { handleIncomingInviteFrame(frame) }
+                }
+            }
+            scope.launch {
+                relay.topicConnected.collect { topic ->
+                    val room = inviteLinkManager?.getRoomByTopic(topic) ?: return@collect
+                    runCatching { syncPendingFiles(room.chatId) }
                 }
             }
         }
@@ -463,6 +571,301 @@ class ChatRepositoryImpl(
                     updateMessageStatus(packet.receiptTargetMsgId, status)
                 }
             }
+
+            "FILE_OFFER" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                handleIncomingFileOffer(room, packet, frame.opaquePayload)
+            }
+
+            "SYNC_PENDING" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                handleIncomingSyncPending(room)
+            }
+
+            "FILE_REQUEST" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                handleIncomingFileRequest(room, packet)
+            }
+
+            "FILE_ACK" -> {
+                if (packet.transferId.isNotBlank()) {
+                    val existing = messageDao.getMessageByTransferId(packet.transferId)
+                    messageDao.markFileDelivered(
+                        transferId = packet.transferId,
+                        mediaFileName = null,
+                        bytesTransferred = packet.fileSize.coerceAtLeast(existing?.fileSizeBytes ?: 0L),
+                        lastVerifiedChunk = existing?.totalChunks ?: 0
+                    )
+                    if (existing != null && existing.isOutgoing) {
+                        chatDao.updateLastMessageStatusForSender(
+                            chatId = existing.chatId,
+                            senderId = existing.senderId,
+                            status = MessageStatus.DELIVERED.name
+                        )
+                    }
+                }
+            }
+
+            "FILE_RESEND_REQUEST" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                handleIncomingFileResendRequest(room, packet)
+            }
+
+            "FILE_CACHE_EXPIRED" -> {
+                if (packet.transferId.isNotBlank()) {
+                    p2pManager?.clearTransferState(packet.transferId)
+                    messageDao.updateFileTransferState(packet.transferId, FileTransferState.CACHE_EXPIRED.name)
+                }
+            }
+
+            "RTC_OFFER", "RTC_ANSWER", "RTC_ICE" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                p2pManager?.handleSignalPacket(room, packet)
+            }
+        }
+    }
+
+    private suspend fun handleIncomingFileOffer(
+        room: InviteRoomRecord,
+        packet: InviteWireInnerPacket,
+        opaquePayload: String
+    ) {
+        val activeRoom = inviteLinkManager?.getRoomByChatId(room.chatId) ?: room
+        val tid = packet.transferId.ifBlank { return }
+        val existing = messageDao.getMessageByTransferId(tid)
+        val type = runCatching { MessageType.valueOf(packet.mediaType) }.getOrDefault(MessageType.FILE)
+        val chunkSize = packet.chunkSize.takeIf { it > 0 } ?: EncryptedMediaStore.DEFAULT_CHUNK_SIZE
+        val totalChunks = packet.totalChunks.coerceAtLeast(1)
+
+        if (existing != null) {
+            if (existing.isFileDelivered) {
+                // Sender may have missed our earlier FILE_ACK — re-acknowledge cleanly
+                sendFileAck(activeRoom, tid, existing.fileSizeBytes)
+                return
+            }
+            if (existing.transferState == FileTransferState.DELETED_LOCAL.name) {
+                // User explicitly deleted this copy locally; do not auto-redownload unless they ask
+                return
+            }
+            if (existing.transferState == FileTransferState.CACHE_EXPIRED.name) return
+            requestFileTransfer(activeRoom.chatId, tid)
+            return
+        }
+
+        val displayContent = packet.body.ifBlank { packet.fileName }
+        val previewLabel = mediaPreviewLabel(type, packet.fileName, displayContent)
+        val (sealedContent, contentIv) = encryptionRepository.sealForStorage(
+            displayContent.toByteArray(Charsets.UTF_8)
+        )
+        val (sealedPreview, previewIv) = encryptionRepository.sealForStorage(
+            previewLabel.toByteArray(Charsets.UTF_8)
+        )
+        val entity = MessageEntity(
+            id = packet.msgId,
+            chatId = activeRoom.chatId,
+            senderId = activeRoom.peerUserId,
+            recipientId = EncryptionRepository.LOCAL_USER_ID,
+            sealedContentCiphertext = sealedContent,
+            sealedContentIv = contentIv,
+            type = type.name,
+            status = MessageStatus.DELIVERED.name,
+            timestamp = packet.ts,
+            isOutgoing = false,
+            encryptedMediaFileName = null,
+            mediaMimeType = packet.mimeType.ifBlank { null },
+            mediaDurationMs = packet.durationMs,
+            waveformCsv = packet.waveformCsv,
+            wireIvHexPrefix = opaquePayload.take(16).uppercase(),
+            ratchetIndex = packet.seq,
+            dhRatchetStep = if (activeRoom.isPeerLinked) 1 else 0,
+            keyExchangeMode = "InviteLink-ECDH-P256 + WebRTC-DTLS + AES-256-GCM",
+            transferId = tid,
+            originalFileName = packet.fileName.ifBlank { "file" },
+            fileSizeBytes = packet.fileSize,
+            sha256Hex = packet.sha256.ifBlank { null },
+            isFileDelivered = false,
+            transferState = FileTransferState.PENDING.name,
+            bytesTransferred = 0L,
+            lastVerifiedChunk = 0,
+            totalChunks = totalChunks
+        )
+        val chat = chatDao.getChatById(activeRoom.chatId)
+        val nextUnread = (chat?.unreadCount ?: 0) + 1
+        database.withTransaction {
+            messageDao.upsertMessage(entity)
+            chatDao.updateLastMessage(
+                chatId = activeRoom.chatId,
+                ciphertext = sealedPreview,
+                iv = previewIv,
+                timestamp = packet.ts,
+                senderId = activeRoom.peerUserId,
+                type = type.name,
+                status = MessageStatus.DELIVERED.name,
+                unreadCount = nextUnread
+            )
+        }
+        notifier.notifyIncomingMessage(
+            chatId = activeRoom.chatId,
+            senderName = packet.senderName.ifBlank { activeRoom.peerDisplayName },
+            previewText = previewLabel,
+            timestamp = packet.ts,
+            unreadCount = nextUnread,
+            isMuted = chat?.isMuted ?: false
+        )
+        // Auto-initiate direct P2P receive if we are online
+        requestFileTransfer(activeRoom.chatId, tid)
+    }
+
+    private suspend fun handleIncomingSyncPending(room: InviteRoomRecord) {
+        val manager = inviteLinkManager ?: return
+        val activeRoom = manager.getRoomByChatId(room.chatId) ?: room
+        val pendingOutgoing = messageDao.getPendingOutgoingFilesForChat(activeRoom.chatId)
+        for (entity in pendingOutgoing) {
+            val tid = entity.transferId ?: continue
+            val mediaFile = entity.encryptedMediaFileName
+            if (mediaFile == null || !mediaStore.exists(mediaFile)) {
+                messageDao.updateFileTransferState(tid, FileTransferState.CACHE_EXPIRED.name)
+                sendFileCacheExpired(activeRoom, tid)
+                continue
+            }
+            publishFileOffer(activeRoom, entity)
+            delay(120L)
+        }
+    }
+
+    private suspend fun handleIncomingFileRequest(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
+        val tid = packet.transferId.ifBlank { return }
+        val entity = messageDao.getMessageByTransferId(tid) ?: return
+        val mediaFile = entity.encryptedMediaFileName
+        if (mediaFile == null || !mediaStore.exists(mediaFile)) {
+            messageDao.updateFileTransferState(tid, FileTransferState.CACHE_EXPIRED.name)
+            sendFileCacheExpired(room, tid)
+            return
+        }
+        val chunkSize = EncryptedMediaStore.DEFAULT_CHUNK_SIZE
+        val totalChunks = entity.totalChunks.coerceAtLeast(1)
+        val startChunk = packet.chunkIndex.coerceIn(0, (totalChunks - 1).coerceAtLeast(0))
+        messageDao.updateFileTransferState(tid, FileTransferState.TRANSFERRING.name)
+        p2pManager?.queueOutgoingTransfer(
+            room = room,
+            spec = OutgoingFileSpec(
+                chatId = room.chatId,
+                transferId = tid,
+                encryptedFileName = mediaFile,
+                totalBytes = entity.fileSizeBytes,
+                chunkSize = chunkSize,
+                totalChunks = totalChunks,
+                startChunk = startChunk
+            )
+        )
+    }
+
+    private suspend fun handleIncomingFileResendRequest(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
+        val tid = packet.transferId.ifBlank { return }
+        val entity = messageDao.getMessageByTransferId(tid) ?: run {
+            sendFileCacheExpired(room, tid)
+            return
+        }
+        val mediaFile = entity.encryptedMediaFileName
+        if (mediaFile == null || !mediaStore.exists(mediaFile)) {
+            messageDao.updateFileTransferState(tid, FileTransferState.CACHE_EXPIRED.name)
+            sendFileCacheExpired(room, tid)
+            return
+        }
+        messageDao.updateFileTransferProgress(tid, FileTransferState.WAITING_FOR_PEER.name, 0L, 0)
+        publishFileOffer(room, entity, isResend = true)
+    }
+
+    private suspend fun publishFileOffer(
+        room: InviteRoomRecord,
+        entity: MessageEntity,
+        isResend: Boolean = false
+    ): Boolean {
+        val manager = inviteLinkManager ?: return false
+        val tid = entity.transferId ?: return false
+        val body = runCatching {
+            encryptionRepository.unsealFromStorage(entity.sealedContentCiphertext, entity.sealedContentIv)
+                .toString(Charsets.UTF_8)
+        }.getOrDefault("")
+        val offerMsgId = if (isResend) {
+            "foff_rs_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        } else {
+            entity.id
+        }
+        val packet = InviteWireInnerPacket(
+            kind = "FILE_OFFER",
+            msgId = offerMsgId,
+            senderId = room.localSenderId,
+            senderName = room.localDisplayName,
+            body = body,
+            seq = entity.ratchetIndex,
+            ts = entity.timestamp,
+            transferId = tid,
+            mediaType = entity.type,
+            fileName = entity.originalFileName.orEmpty(),
+            mimeType = entity.mediaMimeType.orEmpty(),
+            fileSize = entity.fileSizeBytes,
+            sha256 = entity.sha256Hex.orEmpty(),
+            chunkSize = EncryptedMediaStore.DEFAULT_CHUNK_SIZE,
+            totalChunks = entity.totalChunks.coerceAtLeast(1),
+            durationMs = entity.mediaDurationMs,
+            waveformCsv = entity.waveformCsv
+        )
+        val blob = manager.encryptWirePacket(room, packet)
+        return inviteRelayClient?.publish(room.topic, blob) ?: false
+    }
+
+    private suspend fun sendFileAck(room: InviteRoomRecord, transferId: String, fileSize: Long) {
+        val manager = inviteLinkManager ?: return
+        val ack = InviteWireInnerPacket(
+            kind = "FILE_ACK",
+            msgId = "fack_${transferId}_${System.currentTimeMillis()}",
+            senderId = room.localSenderId,
+            transferId = transferId,
+            fileSize = fileSize,
+            ts = System.currentTimeMillis()
+        )
+        val blob = manager.encryptWirePacket(room, ack)
+        inviteRelayClient?.publish(room.topic, blob)
+    }
+
+    private suspend fun sendFileCacheExpired(room: InviteRoomRecord, transferId: String) {
+        val manager = inviteLinkManager ?: return
+        val expired = InviteWireInnerPacket(
+            kind = "FILE_CACHE_EXPIRED",
+            msgId = "fexp_${transferId}_${System.currentTimeMillis()}",
+            senderId = room.localSenderId,
+            transferId = transferId,
+            ts = System.currentTimeMillis()
+        )
+        val blob = manager.encryptWirePacket(room, expired)
+        inviteRelayClient?.publish(room.topic, blob)
+    }
+
+    private fun mediaPreviewLabel(type: MessageType, fileName: String, caption: String): String {
+        val cleanCap = caption.trim()
+        return when (type) {
+            MessageType.IMAGE -> if (cleanCap.isNotEmpty()) "Photo: $cleanCap" else "Photo"
+            MessageType.VIDEO -> if (cleanCap.isNotEmpty()) "Video: $cleanCap" else "Video"
+            MessageType.VOICE_NOTE -> cleanCap.ifEmpty { "Voice message" }
+            MessageType.FILE -> if (fileName.isNotBlank()) "File: $fileName" else "File"
+            MessageType.TEXT -> cleanCap
+        }
+    }
+
+    private fun extensionFromMimeAndName(mimeType: String, fileName: String): String {
+        val fromName = fileName.substringAfterLast('.', "").lowercase()
+            .replace(Regex("[^a-z0-9]"), "")
+        if (fromName.isNotEmpty() && fromName.length <= 8) return fromName
+        return when {
+            mimeType.contains("png", ignoreCase = true) -> "png"
+            mimeType.contains("webp", ignoreCase = true) -> "webp"
+            mimeType.contains("jpeg", ignoreCase = true) || mimeType.contains("jpg", ignoreCase = true) -> "jpg"
+            mimeType.contains("mp4", ignoreCase = true) -> "mp4"
+            mimeType.contains("webm", ignoreCase = true) -> "webm"
+            mimeType.contains("pdf", ignoreCase = true) -> "pdf"
+            mimeType.contains("audio", ignoreCase = true) -> "m4a"
+            else -> "bin"
         }
     }
 
@@ -562,14 +965,19 @@ class ChatRepositoryImpl(
         mimeType: String,
         caption: String
     ): Message {
+        val ext = extensionFromMimeAndName(mimeType, "")
         if (inviteLinkManager?.isInviteChat(chatId) == true) {
-            val label = caption.trim().ifEmpty { "Encrypted photo (saved locally; relay supports text)" }
-            return sendInviteTextMessage(inviteLinkManager, chatId, label)
-        }
-        val ext = when {
-            mimeType.contains("png", ignoreCase = true) -> "png"
-            mimeType.contains("webp", ignoreCase = true) -> "webp"
-            else -> "jpg"
+            return sendInviteMediaStream(
+                manager = inviteLinkManager,
+                chatId = chatId,
+                type = MessageType.IMAGE,
+                inputStreamProvider = { ByteArrayInputStream(imageBytes) },
+                fileName = "photo_${System.currentTimeMillis()}.$ext",
+                mimeType = mimeType,
+                caption = caption,
+                durationMs = 0L,
+                waveformSamples = emptyList()
+            )
         }
         val mediaFileName = mediaStore.saveEncryptedMedia(imageBytes, ext)
         val label = caption.trim().ifEmpty { "Photo" }
@@ -605,7 +1013,17 @@ class ChatRepositoryImpl(
         val durationSec = (durationMs / 1000L).coerceAtLeast(1L)
         val formattedDuration = "%d:%02d".format(durationSec / 60, durationSec % 60)
         if (inviteLinkManager?.isInviteChat(chatId) == true) {
-            return sendInviteTextMessage(inviteLinkManager, chatId, "Voice message ($formattedDuration)")
+            return sendInviteMediaStream(
+                manager = inviteLinkManager,
+                chatId = chatId,
+                type = MessageType.VOICE_NOTE,
+                inputStreamProvider = { ByteArrayInputStream(audioBytes) },
+                fileName = "voice_${System.currentTimeMillis()}.m4a",
+                mimeType = mimeType,
+                caption = "Voice message ($formattedDuration)",
+                durationMs = durationMs,
+                waveformSamples = waveformSamples
+            )
         }
         val mediaFileName = mediaStore.saveEncryptedMedia(audioBytes, "m4a")
         val wirePayload = DecryptedContentPayloadDto(
@@ -630,6 +1048,274 @@ class ChatRepositoryImpl(
             mediaDurationMs = durationMs,
             waveformSamples = waveformSamples
         )
+    }
+
+    override suspend fun sendVideoMessage(
+        chatId: String,
+        inputStreamProvider: () -> InputStream?,
+        fileName: String,
+        mimeType: String,
+        durationMs: Long,
+        caption: String
+    ): Message {
+        val cleanName = fileName.ifBlank { "video_${System.currentTimeMillis()}.mp4" }
+        val inviteManager = inviteLinkManager
+        if (inviteManager != null && inviteManager.isInviteChat(chatId)) {
+            return sendInviteMediaStream(
+                manager = inviteManager,
+                chatId = chatId,
+                type = MessageType.VIDEO,
+                inputStreamProvider = inputStreamProvider,
+                fileName = cleanName,
+                mimeType = mimeType,
+                caption = caption,
+                durationMs = durationMs,
+                waveformSamples = emptyList()
+            )
+        }
+        val ext = extensionFromMimeAndName(mimeType, cleanName)
+        val saved = withContext(Dispatchers.IO) {
+            val stream = inputStreamProvider() ?: error("Unable to open video stream")
+            stream.use { mediaStore.saveEncryptedStream(it, ext) }
+        }
+        return sendEncryptedPayload(
+            chatId = chatId,
+            type = MessageType.VIDEO,
+            displayContent = caption.trim().ifEmpty { cleanName },
+            previewLabel = mediaPreviewLabel(MessageType.VIDEO, cleanName, caption),
+            wirePayload = DecryptedContentPayloadDto(body = caption.trim().ifEmpty { cleanName }, mediaMimeType = mimeType, mediaDurationMs = durationMs),
+            encryptedMediaFileName = saved.fileName,
+            mediaMimeType = mimeType,
+            mediaDurationMs = durationMs,
+            waveformSamples = emptyList()
+        )
+    }
+
+    override suspend fun sendFileMessage(
+        chatId: String,
+        inputStreamProvider: () -> InputStream?,
+        fileName: String,
+        mimeType: String,
+        caption: String
+    ): Message {
+        val cleanName = fileName.ifBlank { "document_${System.currentTimeMillis()}.bin" }
+        val inviteManager = inviteLinkManager
+        if (inviteManager != null && inviteManager.isInviteChat(chatId)) {
+            return sendInviteMediaStream(
+                manager = inviteManager,
+                chatId = chatId,
+                type = MessageType.FILE,
+                inputStreamProvider = inputStreamProvider,
+                fileName = cleanName,
+                mimeType = mimeType,
+                caption = caption,
+                durationMs = 0L,
+                waveformSamples = emptyList()
+            )
+        }
+        val ext = extensionFromMimeAndName(mimeType, cleanName)
+        val saved = withContext(Dispatchers.IO) {
+            val stream = inputStreamProvider() ?: error("Unable to open file stream")
+            stream.use { mediaStore.saveEncryptedStream(it, ext) }
+        }
+        return sendEncryptedPayload(
+            chatId = chatId,
+            type = MessageType.FILE,
+            displayContent = caption.trim().ifEmpty { cleanName },
+            previewLabel = mediaPreviewLabel(MessageType.FILE, cleanName, caption),
+            wirePayload = DecryptedContentPayloadDto(body = caption.trim().ifEmpty { cleanName }, mediaMimeType = mimeType),
+            encryptedMediaFileName = saved.fileName,
+            mediaMimeType = mimeType,
+            mediaDurationMs = 0L,
+            waveformSamples = emptyList()
+        )
+    }
+
+    private suspend fun sendInviteMediaStream(
+        manager: InviteLinkManager,
+        chatId: String,
+        type: MessageType,
+        inputStreamProvider: () -> InputStream?,
+        fileName: String,
+        mimeType: String,
+        caption: String,
+        durationMs: Long,
+        waveformSamples: List<Float>
+    ): Message {
+        val (room, seq) = manager.nextSequence(chatId) ?: error("Invite room not found")
+        val ext = extensionFromMimeAndName(mimeType, fileName)
+        val saved = withContext(Dispatchers.IO) {
+            val input = inputStreamProvider() ?: error("Unable to read selected file")
+            input.use { mediaStore.saveEncryptedStream(it, ext) }
+        }
+        val msgId = "imsg_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val transferId = "tr_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        val timestamp = System.currentTimeMillis()
+        val senderId = EncryptionRepository.LOCAL_USER_ID
+        val displayContent = caption.trim()
+        val previewLabel = mediaPreviewLabel(type, fileName, displayContent)
+
+        val (sealedContent, contentIv) = encryptionRepository.sealForStorage(displayContent.toByteArray(Charsets.UTF_8))
+        val (sealedPreview, previewIv) = encryptionRepository.sealForStorage(previewLabel.toByteArray(Charsets.UTF_8))
+
+        val entity = MessageEntity(
+            id = msgId,
+            chatId = chatId,
+            senderId = senderId,
+            recipientId = room.peerUserId,
+            sealedContentCiphertext = sealedContent,
+            sealedContentIv = contentIv,
+            type = type.name,
+            status = MessageStatus.SENDING.name,
+            timestamp = timestamp,
+            isOutgoing = true,
+            encryptedMediaFileName = saved.fileName,
+            mediaMimeType = mimeType,
+            mediaDurationMs = durationMs,
+            waveformCsv = waveformSamples.joinToString(",") { "%.2f".format(it) },
+            wireIvHexPrefix = saved.sha256Hex.take(16).uppercase(),
+            ratchetIndex = seq,
+            dhRatchetStep = if (room.isPeerLinked) 1 else 0,
+            keyExchangeMode = "InviteLink-ECDH-P256 + WebRTC-DTLS + AES-256-GCM",
+            transferId = transferId,
+            originalFileName = fileName,
+            fileSizeBytes = saved.totalBytes,
+            sha256Hex = saved.sha256Hex,
+            isFileDelivered = false,
+            transferState = FileTransferState.PENDING.name,
+            bytesTransferred = 0L,
+            lastVerifiedChunk = 0,
+            totalChunks = saved.totalChunks
+        )
+
+        processedInviteMsgIds.add(msgId)
+        database.withTransaction {
+            messageDao.upsertMessage(entity)
+            chatDao.updateLastMessage(
+                chatId = chatId,
+                ciphertext = sealedPreview,
+                iv = previewIv,
+                timestamp = timestamp,
+                senderId = senderId,
+                type = type.name,
+                status = MessageStatus.SENDING.name,
+                unreadCount = 0
+            )
+            chatDao.updateDraft(chatId, "")
+        }
+
+        // Send ONLY encrypted metadata (FILE_OFFER) — zero file bytes ever touch ntfy.sh!
+        val offerPublished = publishFileOffer(room, entity)
+        val finalMsgStatus = if (offerPublished) MessageStatus.SENT else MessageStatus.FAILED
+        val nextTransferState = if (offerPublished) FileTransferState.WAITING_FOR_PEER.name else FileTransferState.PENDING.name
+        updateMessageStatus(msgId, finalMsgStatus)
+        messageDao.updateFileTransferState(transferId, nextTransferState)
+        return entity.toDomain(displayContent, saved.fileName).copy(
+            status = finalMsgStatus,
+            transferState = FileTransferState.valueOf(nextTransferState)
+        )
+    }
+
+    override suspend fun syncPendingFiles(chatId: String) {
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(chatId) ?: return
+        // 1) Ask peer for any undelivered outgoing files they are holding
+        val syncPacket = InviteWireInnerPacket(
+            kind = "SYNC_PENDING",
+            msgId = "sync_${room.localSenderId}_${System.currentTimeMillis()}",
+            senderId = room.localSenderId,
+            ts = System.currentTimeMillis()
+        )
+        val blob = manager.encryptWirePacket(room, syncPacket)
+        inviteRelayClient?.publish(room.topic, blob)
+
+        // 2) Re-announce our own pending outgoing files (if local encrypted copy still exists)
+        val outgoing = messageDao.getPendingOutgoingFilesForChat(chatId)
+        for (entity in outgoing) {
+            val tid = entity.transferId ?: continue
+            val mediaFile = entity.encryptedMediaFileName
+            if (mediaFile != null && mediaStore.exists(mediaFile)) {
+                publishFileOffer(room, entity)
+            } else {
+                messageDao.updateFileTransferState(tid, FileTransferState.CACHE_EXPIRED.name)
+            }
+        }
+
+        // 3) Resume/request any pending incoming files we already know about
+        val incoming = messageDao.getPendingIncomingFilesForChat(chatId)
+        for (entity in incoming) {
+            val tid = entity.transferId ?: continue
+            requestFileTransfer(chatId, tid)
+        }
+    }
+
+    override suspend fun requestFileTransfer(chatId: String, transferId: String) {
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(chatId) ?: return
+        val entity = messageDao.getMessageByTransferId(transferId) ?: return
+        if (entity.isOutgoing || entity.isFileDelivered) return
+        val rtc = p2pManager ?: return
+
+        val startChunk = rtc.getStagedChunkCount(transferId)
+        val ext = extensionFromMimeAndName(entity.mediaMimeType.orEmpty(), entity.originalFileName.orEmpty())
+        rtc.registerIncomingSpec(
+            IncomingFileSpec(
+                chatId = chatId,
+                transferId = transferId,
+                extension = ext,
+                expectedSize = entity.fileSizeBytes,
+                expectedSha256 = entity.sha256Hex.orEmpty(),
+                chunkSize = EncryptedMediaStore.DEFAULT_CHUNK_SIZE,
+                totalChunks = entity.totalChunks.coerceAtLeast(1),
+                nextExpectedChunk = startChunk
+            )
+        )
+        messageDao.updateFileTransferProgress(
+            transferId = transferId,
+            state = FileTransferState.WAITING_FOR_PEER.name,
+            bytesTransferred = (startChunk.toLong() * EncryptedMediaStore.DEFAULT_CHUNK_SIZE.toLong())
+                .coerceAtMost(entity.fileSizeBytes),
+            lastVerifiedChunk = startChunk
+        )
+        val req = InviteWireInnerPacket(
+            kind = "FILE_REQUEST",
+            msgId = "freq_${transferId}_${System.currentTimeMillis()}",
+            senderId = room.localSenderId,
+            transferId = transferId,
+            chunkIndex = startChunk,
+            ts = System.currentTimeMillis()
+        )
+        val blob = manager.encryptWirePacket(room, req)
+        inviteRelayClient?.publish(room.topic, blob)
+        rtc.ensureConnectionAsOfferer(room)
+    }
+
+    override suspend fun deleteLocalFileOnly(messageId: String) {
+        val entity = messageDao.getMessageById(messageId) ?: return
+        entity.encryptedMediaFileName?.let { mediaStore.deleteMedia(it) }
+        entity.transferId?.let { p2pManager?.clearTransferState(it) }
+        messageDao.markLocalFileDeleted(messageId)
+    }
+
+    override suspend fun requestResendFile(chatId: String, transferId: String) {
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(chatId) ?: return
+        p2pManager?.clearTransferState(transferId)
+        messageDao.updateFileTransferProgress(
+            transferId = transferId,
+            state = FileTransferState.WAITING_FOR_PEER.name,
+            bytesTransferred = 0L,
+            lastVerifiedChunk = 0
+        )
+        val resend = InviteWireInnerPacket(
+            kind = "FILE_RESEND_REQUEST",
+            msgId = "fres_${transferId}_${System.currentTimeMillis()}",
+            senderId = room.localSenderId,
+            transferId = transferId,
+            ts = System.currentTimeMillis()
+        )
+        val blob = manager.encryptWirePacket(room, resend)
+        inviteRelayClient?.publish(room.topic, blob)
     }
 
     private suspend fun sendEncryptedPayload(
@@ -727,7 +1413,9 @@ class ChatRepositoryImpl(
 
         val previewLabel = when (type) {
             MessageType.IMAGE -> "Photo${if (decrypted.body.isNotBlank()) ": ${decrypted.body}" else ""}"
+            MessageType.VIDEO -> "Video${if (decrypted.body.isNotBlank()) ": ${decrypted.body}" else ""}"
             MessageType.VOICE_NOTE -> decrypted.body.ifBlank { "Voice message" }
+            MessageType.FILE -> decrypted.body.ifBlank { "File" }
             MessageType.TEXT -> decrypted.body
         }
 
@@ -884,7 +1572,9 @@ class ChatRepositoryImpl(
     }
 
     override suspend fun clearChatHistory(chatId: String) {
-        val mediaFilesToDelete = messageDao.getMediaFileNamesForChat(chatId)
+        val messages = messageDao.getMessagesByChat(chatId)
+        val mediaFilesToDelete = messages.mapNotNull { it.encryptedMediaFileName }
+        messages.mapNotNull { it.transferId }.forEach { p2pManager?.clearTransferState(it) }
         database.withTransaction {
             messageDao.deleteMessagesByChatId(chatId)
             chatDao.clearChatContentKeepRow(chatId)

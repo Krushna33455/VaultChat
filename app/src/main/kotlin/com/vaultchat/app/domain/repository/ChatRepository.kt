@@ -27,6 +27,26 @@ interface ChatRepository {
         waveformSamples: List<Float>,
         mimeType: String = "audio/mp4"
     ): Message
+    suspend fun sendVideoMessage(
+        chatId: String,
+        inputStreamProvider: () -> java.io.InputStream?,
+        fileName: String,
+        mimeType: String = "video/mp4",
+        durationMs: Long = 0L,
+        caption: String = ""
+    ): Message
+    suspend fun sendFileMessage(
+        chatId: String,
+        inputStreamProvider: () -> java.io.InputStream?,
+        fileName: String,
+        mimeType: String = "application/octet-stream",
+        caption: String = ""
+    ): Message
+
+    suspend fun syncPendingFiles(chatId: String)
+    suspend fun requestFileTransfer(chatId: String, transferId: String)
+    suspend fun deleteLocalFileOnly(messageId: String)
+    suspend fun requestResendFile(chatId: String, transferId: String)
 
     suspend fun processIncomingEnvelope(
         envelope: EncryptedMessageEnvelopeDto,

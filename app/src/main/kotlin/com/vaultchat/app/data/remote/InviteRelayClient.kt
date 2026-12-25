@@ -54,8 +54,11 @@ class InviteRelayClient(
         .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
-    private val _incoming = MutableSharedFlow<RelayIncomingFrame>(extraBufferCapacity = 128)
+    private val _incoming = MutableSharedFlow<RelayIncomingFrame>(extraBufferCapacity = 256)
     val incoming: SharedFlow<RelayIncomingFrame> = _incoming.asSharedFlow()
+
+    private val _topicConnected = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val topicConnected: SharedFlow<String> = _topicConnected.asSharedFlow()
 
     private val activeSockets = ConcurrentHashMap<String, WebSocket>()
     private val desiredTopics = ConcurrentHashMap.newKeySet<String>()
@@ -75,6 +78,7 @@ class InviteRelayClient(
         val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectAttempts[topic] = 0
+                _topicConnected.tryEmit(topic)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {

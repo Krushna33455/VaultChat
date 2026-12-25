@@ -4,6 +4,7 @@ import com.vaultchat.app.data.local.dao.ChatWithPeer
 import com.vaultchat.app.data.local.entity.MessageEntity
 import com.vaultchat.app.data.local.entity.UserEntity
 import com.vaultchat.app.domain.model.Chat
+import com.vaultchat.app.domain.model.FileTransferState
 import com.vaultchat.app.domain.model.Message
 import com.vaultchat.app.domain.model.MessageStatus
 import com.vaultchat.app.domain.model.MessageType
@@ -86,5 +87,15 @@ fun MessageEntity.toDomain(
     ivPreviewHex = wireIvHexPrefix,
     ratchetIndex = ratchetIndex,
     dhRatchetStep = dhRatchetStep,
-    keyExchangeMode = keyExchangeMode
+    keyExchangeMode = keyExchangeMode,
+    transferId = transferId,
+    originalFileName = originalFileName,
+    fileSizeBytes = fileSizeBytes,
+    sha256Hex = sha256Hex,
+    isFileDelivered = isFileDelivered,
+    transferState = runCatching { FileTransferState.valueOf(transferState) }
+        .getOrDefault(FileTransferState.NONE),
+    bytesTransferred = bytesTransferred,
+    lastVerifiedChunk = lastVerifiedChunk,
+    totalChunks = totalChunks
 )

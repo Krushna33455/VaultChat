@@ -43,5 +43,15 @@ data class MessageEntity(
     val wireIvHexPrefix: String,
     val ratchetIndex: Int,
     val dhRatchetStep: Int,
-    val keyExchangeMode: String
+    val keyExchangeMode: String,
+    // Direct P2P file transfer state (never stores plaintext bytes or file keys)
+    val transferId: String? = null,
+    val originalFileName: String? = null,
+    val fileSizeBytes: Long = 0L,
+    val sha256Hex: String? = null,
+    val isFileDelivered: Boolean = false,
+    val transferState: String = "NONE",
+    val bytesTransferred: Long = 0L,
+    val lastVerifiedChunk: Int = 0,
+    val totalChunks: Int = 0
 )
