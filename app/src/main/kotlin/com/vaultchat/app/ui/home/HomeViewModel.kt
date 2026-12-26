@@ -9,12 +9,16 @@ import com.vaultchat.app.domain.usecase.DeleteChatHistoryUseCase
 import com.vaultchat.app.domain.usecase.ObserveChatsUseCase
 import com.vaultchat.app.domain.usecase.ToggleArchiveChatUseCase
 import com.vaultchat.app.domain.usecase.ToggleMuteChatUseCase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class HomeViewModel(
     private val chatRepository: ChatRepository,
@@ -29,6 +33,8 @@ class HomeViewModel(
     private val searchQuery = MutableStateFlow("")
     private val isSearchActive = MutableStateFlow(false)
     private val selectedFilter = MutableStateFlow(ChatFilter.ALL)
+    private val deepSearchHits = MutableStateFlow<List<com.vaultchat.app.domain.model.Message>>(emptyList())
+    private var searchJob: Job? = null
     private val contextMenuChatId = MutableStateFlow<String?>(null)
     private val isContactPickerVisible = MutableStateFlow(false)
     private val snackbarMessage = MutableStateFlow<String?>(null)
@@ -100,19 +106,45 @@ class HomeViewModel(
         observeChatsUseCase(),
         userRepository.observeContacts(),
         uiControls,
-        inviteControls
-    ) { allChats, contacts, ctrl, inv ->
+        inviteControls,
+        deepSearchHits
+    ) { allChats, contacts, ctrl, inv, hits ->
         val archivedCount = allChats.count { it.isArchived }
+        val q = ctrl.query.trim()
         val filtered = allChats.filter { chat ->
             val matchesFilter = when (ctrl.filter) {
                 ChatFilter.ALL -> !chat.isArchived
                 ChatFilter.UNREAD -> !chat.isArchived && chat.unreadCount > 0
                 ChatFilter.ARCHIVED -> chat.isArchived
             }
-            val matchesQuery = ctrl.query.isBlank() ||
-                chat.peerUser.displayName.contains(ctrl.query, ignoreCase = true) ||
-                chat.lastMessagePreview.contains(ctrl.query, ignoreCase = true)
+            val matchesQuery = q.isBlank() ||
+                chat.peerUser.shownName.contains(q, ignoreCase = true) ||
+                chat.peerUser.displayName.contains(q, ignoreCase = true) ||
+                chat.peerUser.username.contains(q, ignoreCase = true) ||
+                chat.lastMessagePreview.contains(q, ignoreCase = true)
             matchesFilter && matchesQuery
+        }
+        val chatNameById = allChats.associate { it.id to it.peerUser.shownName }
+        val matchedContacts = if (q.isBlank()) {
+            emptyList()
+        } else {
+            contacts.filter { u ->
+                u.shownName.contains(q, ignoreCase = true) ||
+                    u.displayName.contains(q, ignoreCase = true) ||
+                    u.username.contains(q, ignoreCase = true)
+            }
+        }
+        val matchedFiles = if (q.isBlank()) {
+            emptyList()
+        } else {
+            hits.filter { it.type != com.vaultchat.app.domain.model.MessageType.TEXT }
+                .map { SearchMessageHit(it, chatNameById[it.chatId] ?: "Chat") }
+        }
+        val matchedMessages = if (q.isBlank()) {
+            emptyList()
+        } else {
+            hits.filter { it.type == com.vaultchat.app.domain.model.MessageType.TEXT }
+                .map { SearchMessageHit(it, chatNameById[it.chatId] ?: "Chat") }
         }
         val menuChat = ctrl.menuChatId?.let { id -> allChats.find { it.id == id } }
 
@@ -120,6 +152,9 @@ class HomeViewModel(
             isLoading = ctrl.loading && allChats.isEmpty(),
             chats = filtered,
             contacts = contacts,
+            matchedContacts = matchedContacts,
+            matchedMessages = matchedMessages,
+            matchedFiles = matchedFiles,
             archivedCount = archivedCount,
             searchQuery = ctrl.query,
             isSearchActive = ctrl.searchActive,
@@ -150,11 +185,27 @@ class HomeViewModel(
 
     fun onSearchToggle(active: Boolean) {
         isSearchActive.value = active
-        if (!active) searchQuery.value = ""
+        if (!active) {
+            searchQuery.value = ""
+            deepSearchHits.value = emptyList()
+            searchJob?.cancel()
+        }
     }
 
     fun onSearchQueryChange(query: String) {
         searchQuery.value = query
+        searchJob?.cancel()
+        if (query.trim().length < 2) {
+            deepSearchHits.value = emptyList()
+            return
+        }
+        searchJob = viewModelScope.launch {
+            delay(180L)
+            val hits = withContext(Dispatchers.IO) {
+                chatRepository.searchLocalMessages(query)
+            }
+            deepSearchHits.value = hits
+        }
     }
 
     fun onFilterSelected(filter: ChatFilter) {

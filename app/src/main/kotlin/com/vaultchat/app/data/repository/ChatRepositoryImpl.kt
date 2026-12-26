@@ -880,6 +880,42 @@ class ChatRepositoryImpl(
 
     override fun getLastConnectionError(chatId: String): String? = connectionErrorsByChatId[chatId]
 
+    override suspend fun searchLocalMessages(query: String): List<Message> = withContext(Dispatchers.IO) {
+        val needle = query.trim().lowercase()
+        if (needle.length < 2) return@withContext emptyList()
+        val results = mutableListOf<Message>()
+        val chats = cachedChatsById.values.toList()
+            .ifEmpty { chatDao.getChatById("").let { emptyList() } }
+        val chatIds = if (chats.isNotEmpty()) {
+            chats.map { it.id }
+        } else {
+            inviteLinkManager?.getAllRooms()?.map { it.chatId }.orEmpty()
+        }
+        val allChatIds = (chatIds + cachedMessagesByChatId.keys).distinct()
+        for (cid in allChatIds) {
+            val msgs = cachedMessagesByChatId[cid]
+                ?: messageDao.getMessagesByChat(cid).map { mapMessageEntity(it) }
+                    .also { cachedMessagesByChatId[cid] = it }
+            for (m in msgs) {
+                if (m.isDeleted || m.isSystemMessage) continue
+                val textMatch = m.content.lowercase().contains(needle)
+                val fileMatch = m.originalFileName?.lowercase()?.contains(needle) == true
+                val typeMatch = when (m.type) {
+                    MessageType.IMAGE -> needle == "photo" || needle == "image" || needle == "pic"
+                    MessageType.VIDEO -> needle == "video"
+                    MessageType.VOICE_NOTE -> needle == "voice" || needle == "audio"
+                    MessageType.FILE -> needle == "file" || needle == "doc" || needle == "document"
+                    else -> false
+                }
+                if (textMatch || fileMatch || typeMatch) {
+                    results.add(m)
+                    if (results.size >= 40) return@withContext results.sortedByDescending { it.timestamp }
+                }
+            }
+        }
+        results.sortedByDescending { it.timestamp }
+    }
+
     override suspend fun updateContactCustomName(userId: String, customName: String) {
         withContext(Dispatchers.IO) {
             userDao.updateCustomName(userId, customName.trim())

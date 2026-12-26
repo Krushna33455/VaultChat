@@ -630,10 +630,6 @@ fun ChatScreen(
                 viewModel.onShowAttachmentSheet(false)
                 startVoiceNoteFlow()
             },
-            onSendSampleEncryptedPhoto = {
-                val sampleBytes = createSampleEncryptedImageBytes()
-                viewModel.onSendImage(sampleBytes, "image/png", caption = "Encrypted blueprint preview")
-            },
             onDismiss = { viewModel.onShowAttachmentSheet(false) }
         )
     }

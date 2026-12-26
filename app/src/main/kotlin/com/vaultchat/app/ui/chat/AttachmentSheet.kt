@@ -16,7 +16,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,7 +41,6 @@ fun AttachmentSheet(
     onPickVideo: () -> Unit,
     onPickDocument: () -> Unit,
     onSendVoiceNoteQuick: () -> Unit,
-    onSendSampleEncryptedPhoto: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = VaultChatThemeTokens.colors
@@ -105,12 +103,6 @@ fun AttachmentSheet(
                     label = "Voice Note",
                     bgColor = Color(0xFFFF6D00),
                     onClick = onSendVoiceNoteQuick
-                )
-                AttachmentOption(
-                    icon = Icons.Rounded.Lock,
-                    label = "Demo Photo",
-                    bgColor = Color(0xFF008069),
-                    onClick = onSendSampleEncryptedPhoto
                 )
             }
         }

@@ -131,6 +131,9 @@ interface ChatRepository {
     suspend fun unblockUser(userId: String) {}
     fun getLastConnectionError(chatId: String): String? = null
 
+    /** Local-only keyword search across decrypted messages & encrypted file metadata (never leaves phone). */
+    suspend fun searchLocalMessages(query: String): List<Message> = emptyList()
+
     // Configurable zero-knowledge relay server (default: https://ntfy.sh) & error reporting
     fun getRelayServerUrl(): String = "https://ntfy.sh"
     fun updateRelayServerUrl(url: String) {}

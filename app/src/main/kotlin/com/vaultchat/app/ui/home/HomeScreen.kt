@@ -282,13 +282,6 @@ fun HomeScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Simulate incoming push + vibration") },
-                                    onClick = {
-                                        overflowExpanded = false
-                                        viewModel.onSimulateIncomingPush()
-                                    }
-                                )
-                                DropdownMenuItem(
                                     text = {
                                         Text(
                                             if (state.selectedFilter == ChatFilter.ARCHIVED) {
@@ -427,7 +420,169 @@ fun HomeScreen(
                         }
                     }
 
-                    if (state.chats.isEmpty()) {
+                    if (state.searchQuery.isNotBlank()) {
+                        val hasAny = state.matchedContacts.isNotEmpty() ||
+                            state.chats.isNotEmpty() ||
+                            state.matchedMessages.isNotEmpty() ||
+                            state.matchedFiles.isNotEmpty()
+                        if (!hasAny) {
+                            item(key = "search_empty") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 64.dp, horizontal = 32.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "No results found for \"${state.searchQuery}\"",
+                                        color = colors.textSecondary,
+                                        fontSize = 14.sp
+                                    )
+                                }
+                            }
+                        } else {
+                            if (state.matchedContacts.isNotEmpty()) {
+                                item(key = "hdr_contacts") {
+                                    SearchSectionHeader("Contacts")
+                                }
+                                items(state.matchedContacts, key = { "c_${it.id}" }) { user ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                viewModel.onStartChatWithUser(user.id) { cid ->
+                                                    onOpenChat(cid)
+                                                }
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        AvatarBadge(
+                                            initials = user.initials,
+                                            colorHex = user.avatarColorHex,
+                                            size = 42.dp,
+                                            isOnline = user.isOnline
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = user.shownName,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 15.sp,
+                                                color = colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (user.username.isNotBlank()) {
+                                                Text(
+                                                    text = "@${user.username}",
+                                                    fontSize = 12.5.sp,
+                                                    color = colors.textSecondary,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (state.chats.isNotEmpty()) {
+                                item(key = "hdr_chats") {
+                                    SearchSectionHeader("Chats")
+                                }
+                                items(state.chats, key = { "ch_${it.id}" }) { chat ->
+                                    ChatListRow(
+                                        chat = chat,
+                                        isSelected = state.contextMenuChat?.id == chat.id,
+                                        onClick = { onOpenChat(chat.id) },
+                                        onLongClick = { viewModel.onChatLongPress(chat) }
+                                    )
+                                }
+                            }
+                            if (state.matchedMessages.isNotEmpty()) {
+                                item(key = "hdr_messages") {
+                                    SearchSectionHeader("Messages")
+                                }
+                                items(state.matchedMessages, key = { "m_${it.message.id}" }) { hit ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onOpenChat(hit.message.chatId) }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = hit.chatName,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 14.5.sp,
+                                                color = colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = formatChatTimestamp(hit.message.timestamp),
+                                                fontSize = 11.5.sp,
+                                                color = colors.textSecondary
+                                            )
+                                        }
+                                        Text(
+                                            text = hit.message.content,
+                                            fontSize = 13.sp,
+                                            color = colors.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            if (state.matchedFiles.isNotEmpty()) {
+                                item(key = "hdr_files") {
+                                    SearchSectionHeader("Files & Media")
+                                }
+                                items(state.matchedFiles, key = { "f_${it.message.id}" }) { hit ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onOpenChat(hit.message.chatId) }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = when (hit.message.type) {
+                                                MessageType.IMAGE -> Icons.Outlined.PhotoCamera
+                                                MessageType.VIDEO -> Icons.Outlined.Videocam
+                                                MessageType.VOICE_NOTE -> Icons.Outlined.Mic
+                                                else -> Icons.Outlined.AttachFile
+                                            },
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = hit.message.originalFileName?.ifBlank { null }
+                                                    ?: hit.message.content.ifBlank { hit.message.type.name.lowercase() },
+                                                fontWeight = FontWeight.Medium,
+                                                fontSize = 14.sp,
+                                                color = colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = hit.chatName,
+                                                fontSize = 12.sp,
+                                                color = colors.textSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (state.chats.isEmpty()) {
                         item(key = "empty_state") {
                             Box(
                                 modifier = Modifier
@@ -945,6 +1100,20 @@ private fun ContactPickerSheet(
             }
         }
     }
+}
+
+@Composable
+private fun SearchSectionHeader(title: String) {
+    val colors = VaultChatThemeTokens.colors
+    Text(
+        text = title,
+        fontSize = 12.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp)
+    )
 }
 
 private fun formatChatTimestamp(timestampMs: Long): String {
