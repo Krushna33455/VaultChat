@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
@@ -96,6 +97,8 @@ fun ProfileScreen(
     val username = profile?.username.orEmpty()
 
     var showEditDialog by remember { mutableStateOf(false) }
+    var showBlockedDialog by remember { mutableStateOf(false) }
+    var blockedUsers by remember { mutableStateOf(chatRepository.getBlockedUsers()) }
     var showRecoverySection by remember { mutableStateOf(false) }
     var showPhrase by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
@@ -133,6 +136,10 @@ fun ProfileScreen(
                 val share = Intent(Intent.ACTION_SEND).apply {
                     type = "image/png"
                     putExtra(Intent.EXTRA_STREAM, qrUri)
+                    putExtra(
+                        Intent.EXTRA_TEXT,
+                        "Scan me on VaultChat to add me as a contact:\nvaultchat://scan"
+                    )
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 context.startActivity(Intent.createChooser(share, "Share QR"))
@@ -329,7 +336,51 @@ fun ProfileScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // Blocked Users entry row (shows saved name + hidden userId/hashId until revealed)
+            Surface(
+                color = colors.chipInactive,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable {
+                        blockedUsers = chatRepository.getBlockedUsers()
+                        showBlockedDialog = true
+                    }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Block,
+                            contentDescription = null,
+                            tint = Color(0xFFD93025),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "Blocked Users",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textPrimary
+                        )
+                    }
+                    Text(
+                        text = blockedUsers.size.toString(),
+                        fontSize = 13.sp,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Hidden Recovery & Backup dropdown section (toggled by Recovery pill)
             AnimatedVisibility(visible = showRecoverySection) {
@@ -437,6 +488,115 @@ fun ProfileScreen(
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+
+    // Blocked Users Dialog: clean chat-list rows (avatar, name, @username only; hash kept internally)
+    if (showBlockedDialog) {
+        var pendingUnblock by remember { mutableStateOf<com.vaultchat.app.core.crypto.BlockedUserRecord?>(null) }
+        AlertDialog(
+            onDismissRequest = { showBlockedDialog = false },
+            containerColor = MaterialTheme.colorScheme.background,
+            title = { Text("Blocked Users", fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                if (blockedUsers.isEmpty()) {
+                    Text(
+                        text = "No blocked users.",
+                        fontSize = 13.5.sp,
+                        color = colors.textSecondary
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        blockedUsers.forEach { entry ->
+                            val displayName = entry.savedName.ifBlank { "Vault User" }
+                            val entryInitials = displayName
+                                .trim()
+                                .split(Regex("\\s+"))
+                                .filter { it.isNotEmpty() }
+                                .take(2)
+                                .joinToString("") { it.first().uppercase() }
+                                .ifEmpty { "VC" }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { pendingUnblock = entry }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = entryInitials,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = displayName,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp,
+                                        color = colors.textPrimary,
+                                        maxLines = 1
+                                    )
+                                    if (entry.username.isNotBlank()) {
+                                        Text(
+                                            text = "@${entry.username}",
+                                            fontSize = 13.sp,
+                                            color = colors.textSecondary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBlockedDialog = false }) { Text("Close") }
+            }
+        )
+
+        pendingUnblock?.let { target ->
+            val targetName = target.savedName.ifBlank { "Vault User" }
+            val targetLabel = if (target.username.isNotBlank()) "$targetName (@${target.username})" else targetName
+            AlertDialog(
+                onDismissRequest = { pendingUnblock = null },
+                containerColor = MaterialTheme.colorScheme.background,
+                title = { Text("Unblock user?", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Text(
+                        text = "Do you want to unblock $targetLabel?",
+                        fontSize = 13.5.sp,
+                        color = colors.textSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                chatRepository.unblockUser(target.userId)
+                                blockedUsers = chatRepository.getBlockedUsers()
+                                pendingUnblock = null
+                                snackbarHostState.showSnackbar("Unblocked $targetName")
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                    ) { Text("Unblock", color = Color.White) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingUnblock = null }) { Text("Cancel") }
+                }
+            )
         }
     }
 

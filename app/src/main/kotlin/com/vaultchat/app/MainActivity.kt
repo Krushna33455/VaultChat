@@ -58,6 +58,16 @@ class MainActivity : ComponentActivity() {
         MessageRelayService.start(this)
     }
 
+    override fun onResume() {
+        super.onResume()
+        VaultChatNotifier.isAppInForeground = true
+    }
+
+    override fun onPause() {
+        VaultChatNotifier.isAppInForeground = false
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
@@ -68,7 +78,9 @@ class MainActivity : ComponentActivity() {
         deepLinkChatId = intent.getStringExtra(VaultChatNotifier.EXTRA_CHAT_ID)
         val uriString = intent.data?.toString()
         if (!uriString.isNullOrBlank() &&
-            (uriString.startsWith("vaultchat://invite#") || uriString.startsWith("vaultchat://contact#"))
+            (uriString.startsWith("vaultchat://invite#") ||
+                uriString.startsWith("vaultchat://contact#") ||
+                uriString.startsWith("vaultchat://scan"))
         ) {
             pendingInviteLink = uriString
         }

@@ -135,12 +135,18 @@ fun HomeScreen(
 
     LaunchedEffect(incomingInviteLink) {
         if (!incomingInviteLink.isNullOrBlank()) {
-            if (incomingInviteLink.startsWith("vaultchat://contact#")) {
-                pendingContactLink = incomingInviteLink
-                contactQrError = null
-                showAddContactQr = true
-            } else {
-                viewModel.onOpenJoinInvite(incomingInviteLink)
+            when {
+                incomingInviteLink.startsWith("vaultchat://scan") -> {
+                    pendingContactLink = ""
+                    contactQrError = null
+                    showAddContactQr = true
+                }
+                incomingInviteLink.startsWith("vaultchat://contact#") -> {
+                    pendingContactLink = incomingInviteLink
+                    contactQrError = null
+                    showAddContactQr = true
+                }
+                else -> viewModel.onOpenJoinInvite(incomingInviteLink)
             }
             onInviteLinkConsumed()
         }
@@ -490,12 +496,16 @@ fun HomeScreen(
             chat = targetChat,
             canDeleteChat = canDelete,
             deleteLabel = deleteLabel,
+            isBlocked = viewModel.isUserBlocked(targetChat.peerUser.id),
             onArchive = { viewModel.onToggleArchive(targetChat) },
             onMute = { viewModel.onToggleMute(targetChat) },
             onEditContactName = {
                 viewModel.onDismissContextMenu()
                 renameTarget = targetChat
             },
+            onToggleBlock = if (room == null || room.isPermanentContact) {
+                { viewModel.onToggleBlockUser(targetChat) }
+            } else null,
             onDeleteChat = { viewModel.onDeleteChat(targetChat) },
             onDismiss = viewModel::onDismissContextMenu
         )

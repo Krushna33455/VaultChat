@@ -211,6 +211,26 @@ class HomeViewModel(
 
     fun getInviteRoom(chatId: String) = chatRepository.getInviteRoom(chatId)
     fun getOwnerProfile() = chatRepository.getOwnerProfile()
+    fun isUserBlocked(userId: String) = chatRepository.isUserBlocked(userId)
+
+    fun onToggleBlockUser(chat: Chat) {
+        contextMenuChatId.value = null
+        viewModelScope.launch {
+            val peer = chat.peerUser
+            if (chatRepository.isUserBlocked(peer.id)) {
+                chatRepository.unblockUser(peer.id)
+                snackbarMessage.value = "Unblocked ${peer.shownName}"
+            } else {
+                chatRepository.blockUser(
+                    userId = peer.id,
+                    hashId = peer.hashId,
+                    savedName = peer.shownName,
+                    username = peer.username
+                )
+                snackbarMessage.value = "Blocked ${peer.shownName}"
+            }
+        }
+    }
 
     fun onUpdateContactCustomName(userId: String, customName: String) {
         viewModelScope.launch {

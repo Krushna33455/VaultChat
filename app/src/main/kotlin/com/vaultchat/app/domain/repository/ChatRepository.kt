@@ -1,5 +1,6 @@
 package com.vaultchat.app.domain.repository
 
+import com.vaultchat.app.core.crypto.BlockedUserRecord
 import com.vaultchat.app.core.crypto.OwnerProfileRecord
 import com.vaultchat.app.core.invite.InviteRoomRecord
 import com.vaultchat.app.data.remote.dto.EncryptedMessageEnvelopeDto
@@ -112,7 +113,7 @@ interface ChatRepository {
     suspend fun setPrivateMessageExpiry(chatId: String, durationMs: Long) {}
     suspend fun purgeExpiredMessagesAndRooms() {}
 
-    // Permanent seed-based identity, QR contacts, backup/restore & local alias
+    // Permanent seed-based identity, QR contacts, backup/restore, block list & local alias
     fun getOwnerProfile(): OwnerProfileRecord? = null
     fun getOwnerContactLink(): String? = null
     suspend fun updateOwnerProfile(fullName: String, username: String): OwnerProfileRecord? = null
@@ -122,6 +123,13 @@ interface ChatRepository {
     suspend fun restoreAccountFromPhrase(phrase: String): OwnerProfileRecord? = null
     suspend fun exportEncryptedBackup(passphrase: String): ByteArray = ByteArray(0)
     suspend fun importEncryptedBackup(bytes: ByteArray, passphrase: String): OwnerProfileRecord? = null
+
+    // Block / unblock permanent contacts
+    fun isUserBlocked(userId: String): Boolean = false
+    fun getBlockedUsers(): List<BlockedUserRecord> = emptyList()
+    suspend fun blockUser(userId: String, hashId: String = "", savedName: String = "", username: String = "") {}
+    suspend fun unblockUser(userId: String) {}
+    fun getLastConnectionError(chatId: String): String? = null
 
     // Configurable zero-knowledge relay server (default: https://ntfy.sh) & error reporting
     fun getRelayServerUrl(): String = "https://ntfy.sh"

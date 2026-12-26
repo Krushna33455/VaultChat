@@ -412,6 +412,20 @@ fun ChatScreen(
                                     }
                                 )
                             }
+                            if (activeRoom == null || activeRoom.isPermanentContact) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (viewModel.isPeerBlocked()) "Unblock user" else "Block user",
+                                            color = Color(0xFFD93025)
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        viewModel.onToggleBlockPeer()
+                                    }
+                                )
+                            }
                             if (activeRoom != null && activeRoom.isCreator && (activeRoom.isGroup || activeRoom.isPrivateInvite)) {
                                 DropdownMenuItem(
                                     text = { Text(if (activeRoom.isGroup) "Terminate group room" else "Delete room") },

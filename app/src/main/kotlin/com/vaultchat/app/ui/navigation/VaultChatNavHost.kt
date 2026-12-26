@@ -27,6 +27,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vaultchat.app.core.notification.VaultChatNotifier
 import com.vaultchat.app.di.AppContainer
 import com.vaultchat.app.di.VaultChatViewModelFactory
 import com.vaultchat.app.ui.chat.ChatScreen
@@ -113,6 +114,13 @@ fun VaultChatNavHost(
 
     val onOpenChatStable = remember { { chatId: String -> openChat(chatId, animate = true) } }
     val onOpenProfileStable = remember { { isProfileOpen = true } }
+
+    LaunchedEffect(activeChatId) {
+        VaultChatNotifier.activeChatId = activeChatId
+    }
+    DisposableEffect(Unit) {
+        onDispose { VaultChatNotifier.activeChatId = null }
+    }
 
     LaunchedEffect(initialChatId) {
         if (!initialChatId.isNullOrBlank()) {

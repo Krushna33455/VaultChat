@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.vaultchat.app.core.crypto.AesGcmCipher
 import com.vaultchat.app.core.crypto.BackupContactEntry
+import com.vaultchat.app.core.crypto.BlockedUserRecord
+import com.vaultchat.app.core.crypto.BlockedUsersManager
 import com.vaultchat.app.core.crypto.IdentitySeedManager
 import com.vaultchat.app.core.crypto.OwnerProfileRecord
 import com.vaultchat.app.core.crypto.RatchetSessionState
@@ -82,7 +84,8 @@ class ChatRepositoryImpl(
     private val inviteLinkManager: InviteLinkManager? = null,
     private val inviteRelayClient: InviteRelayClient? = null,
     private val aesGcmCipher: AesGcmCipher = AesGcmCipher(),
-    private val identitySeedManager: IdentitySeedManager? = null
+    private val identitySeedManager: IdentitySeedManager? = null,
+    private val blockedUsersManager: BlockedUsersManager? = null
 ) : ChatRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -91,6 +94,7 @@ class ChatRepositoryImpl(
     private val processedInviteMsgIds = ConcurrentHashMap.newKeySet<String>()
     private val lastSyncByChatMs = ConcurrentHashMap<String, Long>()
     private val lastPresencePingByChatMs = ConcurrentHashMap<String, Long>()
+    private val connectionErrorsByChatId = ConcurrentHashMap<String, String>()
     // In-memory decrypted snapshot cache for instant zero-flash WhatsApp-style chat opening
     private val cachedChatsById = ConcurrentHashMap<String, Chat>()
     private val cachedMessagesByChatId = ConcurrentHashMap<String, List<Message>>()
@@ -275,6 +279,14 @@ class ChatRepositoryImpl(
             }
         }
         runCatching { purgeExpiredMessagesAndRooms() }
+        // Convert any orphaned SENDING messages from a killed/restarted session to FAILED so they show Resend
+        runCatching {
+            inviteLinkManager?.getAllRooms()?.forEach { room ->
+                messageDao.getMessagesByChat(room.chatId)
+                    .filter { it.isOutgoing && !it.isDeleted && it.status == MessageStatus.SENDING.name }
+                    .forEach { updateMessageStatus(it.id, MessageStatus.FAILED) }
+            }
+        }
         runCatching {
             val localIdentity = encryptionRepository.getOrCreateLocalIdentity()
             val localBundle = encryptionRepository.getLocalPublicPreKeyBundle()
@@ -321,6 +333,18 @@ class ChatRepositoryImpl(
     override suspend fun prepareChatForOpen(chatId: String): Unit = withContext(Dispatchers.IO) {
         runCatching {
             val chatRow = chatDao.getChatById(chatId)
+            // Always start a fresh WebRTC connection whenever the user opens a chat
+            // (eliminates stale/zombie channels after reinstalls or network switches).
+            inviteLinkManager?.getRoomByChatId(chatId)?.let { room ->
+                if (!room.isTerminated && !room.isRemoved && !room.isExpired &&
+                    blockedUsersManager?.isBlocked(room.peerUserId) != true
+                ) {
+                    scope.launch {
+                        sendPresencePing(room, force = true)
+                        p2pManager?.reconnectFresh(room)
+                    }
+                }
+            }
             if (chatRow != null && !cachedChatsById.containsKey(chatId)) {
                 val peer = userDao.getUserById(chatRow.peerUserId)
                 if (peer != null) {
@@ -686,6 +710,10 @@ class ChatRepositoryImpl(
             val owner = seedMgr.getOrCreateProfile()
             val card = seedMgr.parseContactLink(rawLink)
             require(card.id != owner.userId) { "You cannot add yourself as a contact" }
+            require(blockedUsersManager?.isBlocked(card.id) != true) {
+                "You blocked this user. Unblock them to connect."
+            }
+            connectionErrorsByChatId.remove(card.id)
 
             val room = manager.getOrCreatePermanentContactRoom(
                 localUserId = owner.userId,
@@ -753,25 +781,28 @@ class ChatRepositoryImpl(
             }
             inviteRelayClient?.ensureSubscribed(room.topic)
 
-            // Send encrypted CONTACT_HELLO to peer's permanent inbox so they auto-add us!
-            val helloPacket = InviteWireInnerPacket(
-                kind = "CONTACT_HELLO",
-                msgId = "hello_${owner.userId.take(12)}_${now}",
-                senderId = owner.userId,
-                senderName = owner.fullName,
-                senderEcPub = owner.ecPubBase64,
-                username = owner.username,
-                userId = owner.userId,
-                hashId = owner.hashId,
-                ts = now
-            )
-            val inboxBlob = manager.encryptForInbox(
-                senderEcPrivBase64 = owner.ecPrivBase64,
-                recipientEcPubBase64 = card.p,
-                recipientUserId = card.id,
-                packet = helloPacket
-            )
-            scope.launch { inviteRelayClient?.publish(peerInbox, inboxBlob) }
+            // Only notify the peer with CONTACT_HELLO when this contact/chat is actually new
+            // (prevents duplicate "added you securely" notifications when opening an existing chat).
+            if (existingChat == null) {
+                val helloPacket = InviteWireInnerPacket(
+                    kind = "CONTACT_HELLO",
+                    msgId = "hello_${owner.userId.take(12)}_${now}",
+                    senderId = owner.userId,
+                    senderName = owner.fullName,
+                    senderEcPub = owner.ecPubBase64,
+                    username = owner.username,
+                    userId = owner.userId,
+                    hashId = owner.hashId,
+                    ts = now
+                )
+                val inboxBlob = manager.encryptForInbox(
+                    senderEcPrivBase64 = owner.ecPrivBase64,
+                    recipientEcPubBase64 = card.p,
+                    recipientUserId = card.id,
+                    packet = helloPacket
+                )
+                scope.launch { inviteRelayClient?.publish(peerInbox, inboxBlob) }
+            }
 
             Chat(
                 id = room.chatId,
@@ -820,6 +851,34 @@ class ChatRepositoryImpl(
     }
 
     override fun getLastRelayError(): String? = inviteRelayClient?.lastPublishError
+
+    override fun isUserBlocked(userId: String): Boolean =
+        blockedUsersManager?.isBlocked(userId) == true
+
+    override fun getBlockedUsers(): List<BlockedUserRecord> =
+        blockedUsersManager?.getBlockedUsers().orEmpty()
+
+    override suspend fun blockUser(userId: String, hashId: String, savedName: String, username: String) =
+        withContext(Dispatchers.IO) {
+            val existing = userDao.getUserById(userId)
+            blockedUsersManager?.blockUser(
+                BlockedUserRecord(
+                    userId = userId,
+                    hashId = hashId.ifBlank { existing?.hashId.orEmpty() },
+                    savedName = savedName.ifBlank { existing?.customName?.ifBlank { existing.displayName } ?: "Vault User" },
+                    username = username.ifBlank { existing?.username.orEmpty() }
+                )
+            )
+            // Mark any existing room offline immediately
+            userDao.setPresence(userId, false, System.currentTimeMillis())
+        }
+
+    override suspend fun unblockUser(userId: String) = withContext(Dispatchers.IO) {
+        blockedUsersManager?.unblockUser(userId)
+        connectionErrorsByChatId.clear()
+    }
+
+    override fun getLastConnectionError(chatId: String): String? = connectionErrorsByChatId[chatId]
 
     override suspend fun updateContactCustomName(userId: String, customName: String) {
         withContext(Dispatchers.IO) {
@@ -1036,19 +1095,32 @@ class ChatRepositoryImpl(
     private suspend fun handleIncomingInviteFrame(frame: RelayIncomingFrame) {
         val manager = inviteLinkManager ?: return
         val seedMgr = identitySeedManager
-        // Route permanent contact CONTACT_HELLO packets arriving on owner's public inbox topic
+        // Route permanent contact packets arriving on owner's public inbox topic
         if (seedMgr != null) {
             val owner = seedMgr.getOrCreateProfile()
             if (frame.topic == owner.inboxTopic) {
                 val hello = manager.decryptFromInbox(owner.userId, owner.ecPrivBase64, frame.opaquePayload) ?: return
                 if (hello.senderId == owner.userId || !processedInviteMsgIds.add(hello.msgId)) return
                 if (hello.kind == "CONTACT_HELLO" && hello.userId.isNotBlank() && hello.senderEcPub.isNotBlank()) {
-                    handleIncomingContactHello(owner, hello)
+                    handleIncomingContactHello(owner, hello, notifyAsNewContact = true)
+                } else if (hello.kind == "PEER_WAKE" && hello.userId.isNotBlank() && hello.senderEcPub.isNotBlank()) {
+                    // Silent wake ping when peer sends a message after we deleted the chat (no "added you" notification!)
+                    handleIncomingContactHello(owner, hello, notifyAsNewContact = false)
+                } else if (hello.kind == "CONNECTION_DENIED" && hello.userId.isNotBlank()) {
+                    val roomForPeer = manager.getAllRooms().firstOrNull { it.peerUserId == hello.userId }
+                    if (roomForPeer != null) {
+                        connectionErrorsByChatId[roomForPeer.chatId] = "You can't connect to this user"
+                        userDao.setPresence(roomForPeer.peerUserId, false, System.currentTimeMillis())
+                    }
                 }
                 return
             }
         }
         val room = manager.getRoomByTopic(frame.topic) ?: return
+        if (blockedUsersManager?.isBlocked(room.peerUserId) == true) {
+            // Silently ignore all frames from blocked users
+            return
+        }
         val packet = manager.decryptWirePacket(room, frame.opaquePayload) ?: return
 
         // Ignore our own echoed frames from the relay
@@ -1096,6 +1168,12 @@ class ChatRepositoryImpl(
                 }
             }
 
+            "CONNECTION_DENIED" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                connectionErrorsByChatId[room.chatId] = "You can't connect to this user"
+                userDao.setPresence(room.peerUserId, false, System.currentTimeMillis())
+            }
+
             else -> {
                 // Ignore any legacy message/file packets from ntfy.sh — all content is direct P2P only.
                 processedInviteMsgIds.remove(packet.msgId)
@@ -1108,7 +1186,7 @@ class ChatRepositoryImpl(
         if (room.isTerminated || room.isRemoved || room.isExpired) return
         val now = System.currentTimeMillis()
         val prev = lastPresencePingByChatMs[room.chatId] ?: 0L
-        if (!force && now - prev < 15_000L) return
+        if (!force && now - prev < 5_000L) return
         lastPresencePingByChatMs[room.chatId] = now
         val ping = InviteWireInnerPacket(
             kind = "PEER_ONLINE",
@@ -1119,6 +1197,32 @@ class ChatRepositoryImpl(
         android.util.Log.i("VaultChatP2P", "Sending PEER_ONLINE ping chat=${room.chatId} force=$force")
         val blob = manager.encryptWirePacket(room, ping)
         scope.launch { inviteRelayClient?.publish(room.topic, blob) }
+        // For permanent contacts, also send an encrypted status wake ping to their permanent inbox
+        // so if they deleted this chat earlier, they silently restore it and receive our real message text.
+        if (room.isPermanentContact && !room.peerEcPubBase64.isNullOrBlank()) {
+            val owner = identitySeedManager?.getOrCreateProfile()
+            if (owner != null) {
+                val peerInbox = IdentitySeedManager.deriveInboxTopic(room.peerUserId, room.peerEcPubBase64)
+                val wakePacket = InviteWireInnerPacket(
+                    kind = "PEER_WAKE",
+                    msgId = "wake_${owner.userId.take(12)}_$now",
+                    senderId = owner.userId,
+                    senderName = owner.fullName,
+                    senderEcPub = owner.ecPubBase64,
+                    username = owner.username,
+                    userId = owner.userId,
+                    hashId = owner.hashId,
+                    ts = now
+                )
+                val wakeBlob = manager.encryptForInbox(
+                    senderEcPrivBase64 = owner.ecPrivBase64,
+                    recipientEcPubBase64 = room.peerEcPubBase64,
+                    recipientUserId = room.peerUserId,
+                    packet = wakePacket
+                )
+                scope.launch { inviteRelayClient?.publish(peerInbox, wakeBlob) }
+            }
+        }
     }
 
     private suspend fun hasPendingOutgoingData(chatId: String): Boolean {
@@ -1277,6 +1381,8 @@ class ChatRepositoryImpl(
                     } else 0L,
                     senderDisplayName = if (activeRoom.isGroup) packet.senderName else ""
                 )
+                // Guard against FK crash if peer previously deleted this chat locally
+                ensureChatAndPeerExist(activeRoom, sealedPreview, previewIv, packet.ts)
                 val chat = chatDao.getChatById(activeRoom.chatId)
                 val nextUnread = (chat?.unreadCount ?: 0) + 1
                 database.withTransaction {
@@ -1433,9 +1539,79 @@ class ChatRepositoryImpl(
         }
     }
 
-    private suspend fun handleIncomingContactHello(owner: OwnerProfileRecord, hello: InviteWireInnerPacket) {
+    private suspend fun ensureChatAndPeerExist(
+        room: InviteRoomRecord,
+        previewCt: ByteArray,
+        previewIv: ByteArray,
+        timestamp: Long
+    ) {
+        if (chatDao.getChatById(room.chatId) != null) return
+        val existingUser = userDao.getUserById(room.peerUserId)
+        val peerEntity = existingUser ?: UserEntity(
+            id = room.peerUserId,
+            displayName = room.peerDisplayName.ifBlank { "Vault User" },
+            phoneNumber = if (room.isPermanentContact) "Permanent contact" else "Invite Room",
+            about = "End-to-end encrypted contact",
+            avatarColorHex = 0xFF008069,
+            isOnline = true,
+            isTyping = false,
+            lastSeenAt = timestamp,
+            ecIdentityPublicKeyBase64 = room.peerEcPubBase64.orEmpty(),
+            rsaPublicKeyBase64 = "",
+            signedPreKeyId = 1,
+            signedPreKeyPublicBase64 = room.peerEcPubBase64.orEmpty(),
+            signedPreKeySignatureBase64 = "",
+            safetyNumber = computeRoomSafetyCode(room.roomId, room.roomKeyBase64),
+            isVerified = true,
+            isPermanentContact = room.isPermanentContact
+        )
+        val chatEntity = ChatEntity(
+            id = room.chatId,
+            peerUserId = peerEntity.id,
+            encryptedPreviewCiphertext = previewCt,
+            encryptedPreviewIv = previewIv,
+            lastMessageTimestamp = timestamp,
+            lastMessageSenderId = null,
+            lastMessageType = null,
+            lastMessageStatus = null,
+            unreadCount = 0,
+            isArchived = false,
+            isMuted = false,
+            isPinned = false,
+            draftText = ""
+        )
+        database.withTransaction {
+            userDao.upsertUser(peerEntity)
+            chatDao.upsertChat(chatEntity)
+        }
+    }
+
+    private suspend fun handleIncomingContactHello(
+        owner: OwnerProfileRecord,
+        hello: InviteWireInnerPacket,
+        notifyAsNewContact: Boolean = true
+    ) {
         val manager = inviteLinkManager ?: return
         val peerInbox = IdentitySeedManager.deriveInboxTopic(hello.userId, hello.senderEcPub)
+        // If blocked, deny connection immediately without creating chat or notifying locally
+        if (blockedUsersManager?.isBlocked(hello.userId) == true) {
+            val deny = InviteWireInnerPacket(
+                kind = "CONNECTION_DENIED",
+                msgId = "deny_${owner.userId.take(12)}_${System.currentTimeMillis()}",
+                senderId = owner.userId,
+                senderEcPub = owner.ecPubBase64,
+                userId = owner.userId,
+                ts = System.currentTimeMillis()
+            )
+            val denyBlob = manager.encryptForInbox(
+                senderEcPrivBase64 = owner.ecPrivBase64,
+                recipientEcPubBase64 = hello.senderEcPub,
+                recipientUserId = hello.userId,
+                packet = deny
+            )
+            scope.launch { inviteRelayClient?.publish(peerInbox, denyBlob) }
+            return
+        }
         val room = manager.getOrCreatePermanentContactRoom(
             localUserId = owner.userId,
             localDisplayName = owner.fullName,
@@ -1446,6 +1622,7 @@ class ChatRepositoryImpl(
             peerEcPubBase64 = hello.senderEcPub
         )
         val existingUser = userDao.getUserById(hello.userId)
+        val existingChat = chatDao.getChatById(room.chatId)
         val now = System.currentTimeMillis()
         val peerEntity = (existingUser ?: UserEntity(
             id = hello.userId,
@@ -1453,7 +1630,7 @@ class ChatRepositoryImpl(
             phoneNumber = if (hello.username.isNotBlank()) "@${hello.username}" else "ID: ${hello.hashId}",
             about = "Permanent E2EE contact • #${hello.hashId}",
             avatarColorHex = 0xFF008069,
-            isOnline = false,
+            isOnline = !notifyAsNewContact,
             isTyping = false,
             lastSeenAt = now,
             ecIdentityPublicKeyBase64 = hello.senderEcPub,
@@ -1475,8 +1652,7 @@ class ChatRepositoryImpl(
             inboxTopic = peerInbox,
             isPermanentContact = true
         )
-        val existingChat = chatDao.getChatById(room.chatId)
-        val preview = "${peerEntity.displayName} added you securely"
+        val preview = if (notifyAsNewContact) "${peerEntity.displayName} added you securely" else ""
         val (prevCt, prevIv) = encryptionRepository.sealForStorage(preview.toByteArray(Charsets.UTF_8))
         val chatEntity = existingChat ?: ChatEntity(
             id = room.chatId,
@@ -1487,7 +1663,7 @@ class ChatRepositoryImpl(
             lastMessageSenderId = null,
             lastMessageType = null,
             lastMessageStatus = null,
-            unreadCount = 1,
+            unreadCount = if (notifyAsNewContact) 1 else 0,
             isArchived = false,
             isMuted = false,
             isPinned = false,
@@ -1498,14 +1674,23 @@ class ChatRepositoryImpl(
             chatDao.upsertChat(chatEntity)
         }
         inviteRelayClient?.ensureSubscribed(room.topic)
-        notifier.notifyIncomingMessage(
-            chatId = room.chatId,
-            senderName = peerEntity.displayName,
-            previewText = preview,
-            timestamp = now,
-            unreadCount = 1,
-            isMuted = chatEntity.isMuted
-        )
+        // If this was a silent wake ping after Delete Chat, connect P2P immediately so real message arrives!
+        if (!notifyAsNewContact && room.localSenderId < room.peerUserId) {
+            p2pManager?.ensureConnectionAsOfferer(room)
+        } else if (!notifyAsNewContact) {
+            sendPresencePing(room)
+        }
+        // Only show "added you securely" for genuinely brand-new CONTACT_HELLO (never duplicates or wakes!)
+        if (notifyAsNewContact && existingChat == null) {
+            notifier.notifyIncomingMessage(
+                chatId = room.chatId,
+                senderName = peerEntity.displayName,
+                previewText = preview,
+                timestamp = now,
+                unreadCount = 1,
+                isMuted = chatEntity.isMuted
+            )
+        }
     }
 
     private suspend fun handleIncomingDeleteForEveryone(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
@@ -1834,6 +2019,7 @@ class ChatRepositoryImpl(
         text: String
     ): Message {
         val (room, seq) = manager.nextSequence(chatId) ?: error("Invite room not found")
+        check(blockedUsersManager?.isBlocked(room.peerUserId) != true) { "You blocked this user" }
         check(!room.isTerminated && !room.isRemoved && !room.isExpired) { "This room is closed" }
         check(room.canSendMessages) { "Only the room creator can send messages" }
         val msgId = "imsg_${UUID.randomUUID().toString().replace("-", "").take(16)}"
@@ -1895,20 +2081,28 @@ class ChatRepositoryImpl(
         }
 
         val rtc = p2pManager
-        val ok = if (rtc != null) {
-            if (rtc.sendDirectPacket(room, wirePacket)) {
-                true
+        var ok = false
+        try {
+            ok = if (rtc != null) {
+                if (rtc.sendDirectPacket(room, wirePacket)) {
+                    true
+                } else {
+                    // Share only connection status ping on ntfy.sh & attempt direct P2P connect
+                    sendPresencePing(room)
+                    val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                    connected && rtc.sendDirectPacket(room, wirePacket)
+                }
             } else {
-                // Share only connection status ping on ntfy.sh & attempt direct P2P connect
-                sendPresencePing(room)
-                val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
-                connected && rtc.sendDirectPacket(room, wirePacket)
+                false
             }
-        } else {
-            false
+        } finally {
+            // Never leave a message permanently stuck on the clock icon (SENDING) if the screen closes/cancels
+            val finalStatus = if (ok) MessageStatus.SENT else MessageStatus.FAILED
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                updateMessageStatus(msgId, finalStatus)
+            }
         }
         val finalStatus = if (ok) MessageStatus.SENT else MessageStatus.FAILED
-        updateMessageStatus(msgId, finalStatus)
         return entity.toDomain(text, null).copy(status = finalStatus)
     }
 
@@ -2141,6 +2335,7 @@ class ChatRepositoryImpl(
         waveformSamples: List<Float>
     ): Message {
         val (room, seq) = manager.nextSequence(chatId) ?: error("Invite room not found")
+        check(blockedUsersManager?.isBlocked(room.peerUserId) != true) { "You blocked this user" }
         check(!room.isTerminated && !room.isRemoved && !room.isExpired) { "This room is closed" }
         check(room.canSendMessages) { "Only the room creator can send messages" }
         val ext = extensionFromMimeAndName(mimeType, fileName)

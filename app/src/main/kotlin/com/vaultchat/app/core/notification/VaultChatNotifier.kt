@@ -46,6 +46,12 @@ class VaultChatNotifier(
         const val EXTRA_REPLY_KEY = "extra_reply_text"
         const val ACTION_MARK_READ = "com.vaultchat.app.ACTION_MARK_READ"
         const val ACTION_QUICK_REPLY = "com.vaultchat.app.ACTION_QUICK_REPLY"
+
+        /** Updated by MainActivity and VaultChatNavHost so open chats vibrate mildly with no notification. */
+        @Volatile
+        var isAppInForeground: Boolean = false
+        @Volatile
+        var activeChatId: String? = null
     }
 
     override fun notifyIncomingMessage(
@@ -58,11 +64,14 @@ class VaultChatNotifier(
     ) {
         if (isMuted) return
 
-        // Ensure channel exists with vibration enabled by default
-        NotificationChannels.createAll(context)
+        // If this exact chat window is open in foreground: mild single vibration ONLY, no notification.
+        if (isAppInForeground && activeChatId == chatId) {
+            triggerMildForegroundVibration()
+            return
+        }
 
-        // Trigger explicit device vibration so screen-off / pocket alerts always fire
-        triggerVibrationAlert()
+        // Ensure channel exists with vibration enabled by default (channel itself vibrates ONCE — no duplicate manual buzz).
+        NotificationChannels.createAll(context)
 
         val hasPostPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
@@ -160,18 +169,10 @@ class VaultChatNotifier(
     }
 
     /**
-     * Vibrates using a brief wake-safe waveform so the user feels new messages even if
-     * the display is turned off.
+     * Gentle single vibration when a message arrives inside the currently open chat window.
      */
-    private fun triggerVibrationAlert() {
+    private fun triggerMildForegroundVibration() {
         runCatching {
-            val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            val wakeLock = powerManager?.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "VaultChat:MessageVibration"
-            )
-            wakeLock?.acquire(1_000L)
-
             val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
                 manager?.defaultVibrator
@@ -179,13 +180,8 @@ class VaultChatNotifier(
                 @Suppress("DEPRECATION")
                 context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             }
-
             if (vibrator?.hasVibrator() == true) {
-                val effect = VibrationEffect.createWaveform(
-                    NotificationChannels.DEFAULT_VIBRATION_PATTERN,
-                    intArrayOf(0, 220, 0, 255),
-                    -1
-                )
+                val effect = VibrationEffect.createOneShot(130L, 210)
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_NOTIFICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -197,7 +193,6 @@ class VaultChatNotifier(
                     vibrator.vibrate(effect, attrs)
                 }
             }
-            if (wakeLock?.isHeld == true) wakeLock.release()
         }
     }
 }

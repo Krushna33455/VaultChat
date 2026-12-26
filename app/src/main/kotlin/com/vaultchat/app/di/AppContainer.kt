@@ -4,6 +4,7 @@ import android.content.Context
 import com.vaultchat.app.BuildConfig
 import com.vaultchat.app.core.crypto.AesGcmCipher
 import com.vaultchat.app.core.crypto.AndroidKeystoreMasterKeyProvider
+import com.vaultchat.app.core.crypto.BlockedUsersManager
 import com.vaultchat.app.core.crypto.DoubleRatchetEngine
 import com.vaultchat.app.core.crypto.IdentitySeedManager
 import com.vaultchat.app.core.crypto.KeyExchangeManager
@@ -63,6 +64,11 @@ class AppContainer(context: Context) {
         aesGcmCipher = aesGcmCipher,
         json = json
     )
+    val blockedUsersManager: BlockedUsersManager = BlockedUsersManager(
+        storageFile = File(appContext.noBackupFilesDir, "blocked_users.enc"),
+        masterKeyProvider = masterKeyProvider,
+        json = json
+    )
     val inviteLinkManager: InviteLinkManager = InviteLinkManager(
         storageFile = File(appContext.noBackupFilesDir, "invite_rooms.enc"),
         masterKeyProvider = masterKeyProvider,
@@ -120,7 +126,8 @@ class AppContainer(context: Context) {
         inviteLinkManager = inviteLinkManager,
         inviteRelayClient = inviteRelayClient,
         aesGcmCipher = aesGcmCipher,
-        identitySeedManager = identitySeedManager
+        identitySeedManager = identitySeedManager,
+        blockedUsersManager = blockedUsersManager
     )
 
     val observeChatsUseCase = ObserveChatsUseCase(chatRepository)

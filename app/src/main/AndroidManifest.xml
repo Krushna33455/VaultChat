@@ -4,6 +4,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -64,6 +65,16 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:host="contact"
+                    android:scheme="vaultchat" />
+            </intent-filter>
+
+            <!-- VaultChat-only deep link to jump directly to the QR scanner screen (vaultchat://scan) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="scan"
                     android:scheme="vaultchat" />
             </intent-filter>
         </activity>

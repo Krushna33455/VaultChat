@@ -193,10 +193,11 @@ class ChatViewModel(
                 sendMessageUseCase.sendText(chatId, text)
             }.onSuccess { msg ->
                 if (msg.status == MessageStatus.FAILED) {
-                    snackbarMessage.value = "User offline. Tap to resend."
+                    snackbarMessage.value = chatRepository.getLastConnectionError(chatId)
+                        ?: "User offline. Tap to resend."
                 }
             }.onFailure {
-                snackbarMessage.value = "User offline. Unable to send."
+                snackbarMessage.value = it.message ?: "User offline. Unable to send."
             }
         }
     }
@@ -263,12 +264,36 @@ class ChatViewModel(
                 chatRepository.resendMessage(message.id)
             }.onSuccess { updated ->
                 if (updated == null || updated.status == MessageStatus.FAILED) {
-                    snackbarMessage.value = "User offline. Try again when online."
+                    snackbarMessage.value = chatRepository.getLastConnectionError(chatId)
+                        ?: "User offline. Try again when online."
                 } else {
                     snackbarMessage.value = "Message sent"
                 }
             }.onFailure {
-                snackbarMessage.value = "User offline. Try again when online."
+                snackbarMessage.value = it.message ?: "User offline. Try again when online."
+            }
+        }
+    }
+
+    fun isPeerBlocked(): Boolean {
+        val peer = uiState.value.chat?.peerUser ?: return false
+        return chatRepository.isUserBlocked(peer.id)
+    }
+
+    fun onToggleBlockPeer() {
+        val peer = uiState.value.chat?.peerUser ?: return
+        viewModelScope.launch {
+            if (chatRepository.isUserBlocked(peer.id)) {
+                chatRepository.unblockUser(peer.id)
+                snackbarMessage.value = "Unblocked ${peer.shownName}"
+            } else {
+                chatRepository.blockUser(
+                    userId = peer.id,
+                    hashId = peer.hashId,
+                    savedName = peer.shownName,
+                    username = peer.username
+                )
+                snackbarMessage.value = "Blocked ${peer.shownName}"
             }
         }
     }
