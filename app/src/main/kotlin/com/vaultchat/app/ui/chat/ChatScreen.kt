@@ -133,6 +133,7 @@ fun ChatScreen(
     var longPressedMessage by remember { mutableStateOf<Message?>(null) }
     var showGroupManage by remember { mutableStateOf(false) }
     var showDisappearingSheet by remember { mutableStateOf(false) }
+    var activeVideoPlayback by remember { mutableStateOf<Pair<java.io.File, String>?>(null) }
     var roomRefreshKey by remember { mutableIntStateOf(0) }
     val activeRoom = remember(state.messages.size, roomRefreshKey) { viewModel.getInviteRoom() }
 
@@ -499,6 +500,7 @@ fun ChatScreen(
                             message = message,
                             thumbnailProvider = { path -> viewModel.getCachedThumbnail(path) },
                             thumbnailLoader = { path -> viewModel.loadOrDecodeThumbnail(path) },
+                            videoThumbnailLoader = { path -> viewModel.loadOrExtractVideoThumbnail(context.cacheDir, path) },
                             onImageClick = { path -> viewModel.onOpenFullscreenImage(path) },
                             onOpenMediaClick = { targetMsg ->
                                 val path = targetMsg.mediaPath ?: return@MessageBubble
@@ -508,17 +510,23 @@ fun ChatScreen(
                                         mediaFileName = path,
                                         displayName = targetMsg.originalFileName
                                     ) ?: return@launch
-                                    runCatching {
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            exported
-                                        )
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(uri, targetMsg.mediaMimeType ?: "*/*")
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    if (targetMsg.type == com.vaultchat.app.domain.model.MessageType.VIDEO &&
+                                        isSupportedVideoFormat(targetMsg.originalFileName ?: path, targetMsg.mediaMimeType)
+                                    ) {
+                                        activeVideoPlayback = exported to (targetMsg.originalFileName?.ifBlank { null } ?: "Video")
+                                    } else {
+                                        runCatching {
+                                            val uri = FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                exported
+                                            )
+                                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(uri, targetMsg.mediaMimeType ?: "*/*")
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Open encrypted file"))
                                         }
-                                        context.startActivity(Intent.createChooser(intent, "Open encrypted file"))
                                     }
                                 }
                             },
@@ -606,10 +614,6 @@ fun ChatScreen(
 
     if (state.isAttachmentSheetVisible) {
         AttachmentSheet(
-            onPickCamera = {
-                viewModel.onShowAttachmentSheet(false)
-                openCameraFlow()
-            },
             onPickGallery = {
                 viewModel.onShowAttachmentSheet(false)
                 galleryPickerLauncher.launch(
@@ -625,10 +629,6 @@ fun ChatScreen(
             onPickDocument = {
                 viewModel.onShowAttachmentSheet(false)
                 documentPickerLauncher.launch(arrayOf("*/*"))
-            },
-            onSendVoiceNoteQuick = {
-                viewModel.onShowAttachmentSheet(false)
-                startVoiceNoteFlow()
             },
             onDismiss = { viewModel.onShowAttachmentSheet(false) }
         )
@@ -680,6 +680,14 @@ fun ChatScreen(
         ZoomableFullscreenPhotoDialog(
             bytes = bytes,
             onDismiss = viewModel::onCloseFullscreenImage
+        )
+    }
+
+    activeVideoPlayback?.let { (videoFile, videoTitle) ->
+        VideoPlayerDialog(
+            videoFile = videoFile,
+            title = videoTitle,
+            onDismiss = { activeVideoPlayback = null }
         )
     }
 

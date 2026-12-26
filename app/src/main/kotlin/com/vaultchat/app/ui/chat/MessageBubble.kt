@@ -74,6 +74,7 @@ fun MessageBubble(
     message: Message,
     thumbnailProvider: (String?) -> Bitmap? = { null },
     thumbnailLoader: suspend (String?) -> Bitmap? = { null },
+    videoThumbnailLoader: suspend (String?) -> Bitmap? = { null },
     onImageClick: (String) -> Unit,
     onOpenMediaClick: (Message) -> Unit = {},
     onReceiveOrResumeClick: (String) -> Unit = {},
@@ -185,7 +186,7 @@ fun MessageBubble(
             color = bubbleColor,
             shadowElevation = 0.dp,
             modifier = Modifier
-                .widthIn(max = if (message.type == MessageType.IMAGE) 264.dp else 290.dp)
+                .widthIn(max = if (message.type == MessageType.IMAGE || message.type == MessageType.VIDEO) 264.dp else 290.dp)
                 .combinedClickable(
                     onClick = {
                         if (message.isOutgoing && message.status == MessageStatus.FAILED) {
@@ -375,6 +376,23 @@ fun MessageBubble(
 
                     MessageType.VIDEO -> {
                         val hasLocal = message.mediaPath != null
+                        val cachedThumb = remember(message.mediaPath) {
+                            thumbnailProvider(message.mediaPath)
+                        }
+                        val loadedThumb by produceState(initialValue = cachedThumb, message.mediaPath) {
+                            if (value == null && message.mediaPath != null) {
+                                value = videoThumbnailLoader(message.mediaPath)
+                            }
+                        }
+                        val videoBitmap = remember(loadedThumb) { loadedThumb?.asImageBitmap() }
+                        val aspect = remember(videoBitmap) {
+                            if (videoBitmap != null && videoBitmap.height > 0) {
+                                (videoBitmap.width.toFloat() / videoBitmap.height.toFloat())
+                                    .coerceIn(0.75f, 1.55f)
+                            } else {
+                                1.33f
+                            }
+                        }
                         val isMissingForReceiver = !message.isOutgoing &&
                             !hasLocal &&
                             message.transferId != null &&
@@ -387,8 +405,9 @@ fun MessageBubble(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .aspectRatio(aspect)
                                 .clip(RoundedCornerShape(9.dp))
-                                .background(colors.chipInactive.copy(alpha = 0.7f))
+                                .background(Color(0xFF141E24))
                                 .combinedClickable(
                                     onClick = {
                                         when {
@@ -404,83 +423,135 @@ fun MessageBubble(
                                         }
                                     },
                                     onLongClick = onBubbleLongClick
-                                )
+                                ),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF1E88E5)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            color = Color.White,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = when {
-                                                hasLocal -> Icons.Rounded.PlayArrow
-                                                isMissingForReceiver -> Icons.Rounded.Refresh
-                                                else -> Icons.Rounded.Download
-                                            },
-                                            contentDescription = "Video",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = if (message.isOutgoing) 64.dp else 46.dp)
-                                ) {
-                                    Text(
-                                        text = if (isMissingForReceiver) "Tap to request again" else "Video",
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                            when {
+                                videoBitmap != null -> {
+                                    Image(
+                                        bitmap = videoBitmap,
+                                        contentDescription = "Video preview",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
                                     )
-                                    Text(
-                                        text = formatFileSize(message.fileSizeBytes),
-                                        fontSize = 11.5.sp,
-                                        color = colors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                }
+                                isLoading -> {
+                                    PhotoShimmerSkeleton(
+                                        progress = if (message.fileSizeBytes > 0L &&
+                                            message.transferState == FileTransferState.TRANSFERRING
+                                        ) {
+                                            (message.bytesTransferred.toFloat() / message.fileSizeBytes.toFloat())
+                                                .coerceIn(0.05f, 1f)
+                                        } else {
+                                            null
+                                        }
                                     )
                                 }
                             }
+
+                            if (!isLoading) {
+                                if (isMissingForReceiver) {
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = Color.Black.copy(alpha = 0.6f)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = if (message.transferState == FileTransferState.FAILED) {
+                                                    Icons.Rounded.Download
+                                                } else {
+                                                    Icons.Rounded.Refresh
+                                                },
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = if (message.transferState == FileTransferState.FAILED) {
+                                                    "Retry"
+                                                } else {
+                                                    "Request again"
+                                                },
+                                                color = Color.White,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.55f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "Play video",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(32.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(44.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
+                                        )
+                                    )
+                            )
+
+                            val metaLabel = buildString {
+                                if (message.mediaDurationMs > 0L) {
+                                    append(formatVideoDuration(message.mediaDurationMs))
+                                    append(" • ")
+                                }
+                                append(formatFileSize(message.fileSizeBytes))
+                            }
+                            Text(
+                                text = metaLabel,
+                                fontSize = 10.5.sp,
+                                color = Color.White.copy(alpha = 0.92f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(start = 8.dp, bottom = 6.dp)
+                            )
+
                             Row(
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
-                                    .padding(end = 8.dp, bottom = 5.dp),
+                                    .padding(end = 7.dp, bottom = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Lock,
                                     contentDescription = "Encrypted",
-                                    tint = colors.textSecondary.copy(alpha = 0.7f),
+                                    tint = Color.White.copy(alpha = 0.85f),
                                     modifier = Modifier.size(10.dp)
                                 )
                                 Text(
                                     text = timeLabel,
-                                    fontSize = 10.5.sp,
-                                    color = colors.textSecondary
+                                    fontSize = 11.sp,
+                                    color = Color.White
                                 )
                                 if (message.isOutgoing) {
-                                    ReceiptTicks(status = message.status, size = 14.dp)
+                                    ReceiptTicks(
+                                        status = message.status,
+                                        size = 15.dp,
+                                        tintOverride = Color.White
+                                    )
                                 }
                             }
                         }

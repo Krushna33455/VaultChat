@@ -2155,32 +2155,42 @@ class ChatRepositoryImpl(
                 .toString(Charsets.UTF_8)
         }.getOrDefault("")
 
-        val rtc = p2pManager
-        val connected = rtc != null && (rtc.isChannelOpen(room.chatId) || run {
-            sendPresencePing(room, force = true)
-            rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
-        })
-        val ok = if (!connected || rtc == null) {
-            false
-        } else if (entity.type == MessageType.TEXT.name) {
-            val packet = InviteWireInnerPacket(
-                kind = "TEXT",
-                msgId = entity.id,
-                senderId = room.localSenderId,
-                senderName = room.localDisplayName,
-                body = plaintext,
-                seq = entity.ratchetIndex,
-                ts = entity.timestamp
-            )
-            rtc.sendDirectPacket(room, packet)
-        } else if (!entity.transferId.isNullOrBlank()) {
-            publishFileOffer(room, entity)
-        } else {
-            false
+        // Immediately clear FAILED state so the red "User offline • Resend" hint disappears while retrying
+        updateMessageStatus(entity.id, MessageStatus.SENDING)
+
+        var ok = false
+        try {
+            val rtc = p2pManager
+            val connected = rtc != null && (rtc.isChannelOpen(room.chatId) || run {
+                sendPresencePing(room, force = true)
+                rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+            })
+            ok = if (!connected || rtc == null) {
+                false
+            } else if (entity.type == MessageType.TEXT.name) {
+                val packet = InviteWireInnerPacket(
+                    kind = "TEXT",
+                    msgId = entity.id,
+                    senderId = room.localSenderId,
+                    senderName = room.localDisplayName,
+                    body = plaintext,
+                    seq = entity.ratchetIndex,
+                    ts = entity.timestamp
+                )
+                rtc.sendDirectPacket(room, packet)
+            } else if (!entity.transferId.isNullOrBlank()) {
+                publishFileOffer(room, entity)
+            } else {
+                false
+            }
+        } finally {
+            val finalStatus = if (ok) MessageStatus.SENT else MessageStatus.FAILED
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                updateMessageStatus(entity.id, finalStatus)
+            }
         }
 
         val finalStatus = if (ok) MessageStatus.SENT else MessageStatus.FAILED
-        updateMessageStatus(entity.id, finalStatus)
         if (ok && !entity.transferId.isNullOrBlank()) {
             messageDao.updateFileTransferState(entity.transferId, FileTransferState.WAITING_FOR_PEER.name)
         }

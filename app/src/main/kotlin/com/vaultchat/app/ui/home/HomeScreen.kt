@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -103,6 +104,7 @@ fun HomeScreen(
     val colors = VaultChatThemeTokens.colors
     val snackbarHostState = remember { SnackbarHostState() }
     var overflowExpanded by remember { mutableStateOf(false) }
+    var showRoomSheet by remember { mutableStateOf(false) }
     var showAddContactQr by remember { mutableStateOf(false) }
     var pendingContactLink by remember { mutableStateOf("") }
     var contactQrError by remember { mutableStateOf<String?>(null) }
@@ -111,6 +113,7 @@ fun HomeScreen(
 
     // Return to the All chats home state before allowing Back to exit the app
     val hasNonHomeState = overflowExpanded ||
+        showRoomSheet ||
         showAddContactQr ||
         renameTarget != null ||
         state.contextMenuChat != null ||
@@ -122,6 +125,7 @@ fun HomeScreen(
     BackHandler(enabled = isForeground && hasNonHomeState) {
         when {
             overflowExpanded -> overflowExpanded = false
+            showRoomSheet -> showRoomSheet = false
             showAddContactQr -> { showAddContactQr = false; contactQrError = null }
             renameTarget != null -> renameTarget = null
             state.contextMenuChat != null -> viewModel.onDismissContextMenu()
@@ -261,45 +265,10 @@ fun HomeScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Create room (Private / Group)") },
-                                    onClick = {
-                                        overflowExpanded = false
-                                        viewModel.onOpenCreateInvite()
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Join room via link") },
-                                    onClick = {
-                                        overflowExpanded = false
-                                        viewModel.onOpenJoinInvite()
-                                    }
-                                )
-                                DropdownMenuItem(
                                     text = { Text("New encrypted chat") },
                                     onClick = {
                                         overflowExpanded = false
                                         viewModel.onShowContactPicker(true)
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            if (state.selectedFilter == ChatFilter.ARCHIVED) {
-                                                "Show active chats"
-                                            } else {
-                                                "Archived (${state.archivedCount})"
-                                            }
-                                        )
-                                    },
-                                    onClick = {
-                                        overflowExpanded = false
-                                        viewModel.onFilterSelected(
-                                            if (state.selectedFilter == ChatFilter.ARCHIVED) {
-                                                ChatFilter.ALL
-                                            } else {
-                                                ChatFilter.ARCHIVED
-                                            }
-                                        )
                                     }
                                 )
                             }
@@ -311,14 +280,14 @@ fun HomeScreen(
         },
         floatingActionButton = {
             FloatingActionButton(
-                onClick = { viewModel.onOpenCreateInvite() },
+                onClick = { showRoomSheet = true },
                 containerColor = colors.accentGreen,
                 contentColor = Color.White,
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.AddLink,
-                    contentDescription = "Create invite link"
+                    contentDescription = "Create or join room"
                 )
             }
         },
@@ -329,49 +298,11 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Direct 2-phone E2EE invite-link controls
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = { viewModel.onOpenCreateInvite() },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.topBarContainer),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AddLink,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Create Room", color = Color.White, fontSize = 13.sp)
-                }
-                OutlinedButton(
-                    onClick = { viewModel.onOpenJoinInvite() },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Link,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Join Link", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
-                }
-            }
-
             // WhatsApp-style filter chip bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 2.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ChatFilterChip(
@@ -738,6 +669,108 @@ fun HomeScreen(
         )
     }
 
+    if (showRoomSheet) {
+        ModalBottomSheet(onDismissRequest = { showRoomSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Encrypted Rooms",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                    color = colors.textPrimary,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.chipInactive)
+                        .clickable {
+                            showRoomSheet = false
+                            viewModel.onOpenCreateInvite()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(colors.topBarContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AddLink,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            text = "Create Room",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = "Start a private or group encrypted room",
+                            fontSize = 12.5.sp,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.chipInactive)
+                        .clickable {
+                            showRoomSheet = false
+                            viewModel.onOpenJoinInvite()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(colors.accentGreen),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            text = "Join Room via Link",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = "Paste or open an encrypted room invite",
+                            fontSize = 12.5.sp,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     if (state.isCreateInviteVisible) {
         CreateInviteDialog(
             generatedLink = state.generatedInviteLink,
@@ -771,7 +804,9 @@ private fun SearchTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.topBarContainer)
-            .padding(horizontal = 4.dp, vertical = 8.dp),
+            .statusBarsPadding()
+            .height(64.dp)
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = onClose) {

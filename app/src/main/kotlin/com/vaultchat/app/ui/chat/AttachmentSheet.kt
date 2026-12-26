@@ -14,9 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AttachFile
-import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -36,11 +34,9 @@ import com.vaultchat.app.ui.theme.VaultChatThemeTokens
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AttachmentSheet(
-    onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickVideo: () -> Unit,
     onPickDocument: () -> Unit,
-    onSendVoiceNoteQuick: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = VaultChatThemeTokens.colors
@@ -69,12 +65,6 @@ fun AttachmentSheet(
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 AttachmentOption(
-                    icon = Icons.Rounded.CameraAlt,
-                    label = "Camera",
-                    bgColor = Color(0xFFE91E63),
-                    onClick = onPickCamera
-                )
-                AttachmentOption(
                     icon = Icons.Rounded.Image,
                     label = "Gallery",
                     bgColor = Color(0xFF9C27B0),
@@ -86,23 +76,11 @@ fun AttachmentSheet(
                     bgColor = Color(0xFF1E88E5),
                     onClick = onPickVideo
                 )
-            }
-            Spacer(modifier = Modifier.height(18.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
                 AttachmentOption(
                     icon = Icons.Rounded.AttachFile,
-                    label = "File",
+                    label = "Files",
                     bgColor = Color(0xFF5E35B1),
                     onClick = onPickDocument
-                )
-                AttachmentOption(
-                    icon = Icons.Rounded.Mic,
-                    label = "Voice Note",
-                    bgColor = Color(0xFFFF6D00),
-                    onClick = onSendVoiceNoteQuick
                 )
             }
         }

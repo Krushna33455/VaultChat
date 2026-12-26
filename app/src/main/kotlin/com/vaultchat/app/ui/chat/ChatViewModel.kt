@@ -543,6 +543,43 @@ class ChatViewModel(
         }
     }
 
+    suspend fun loadOrExtractVideoThumbnail(cacheDir: File, fileName: String?): android.graphics.Bitmap? {
+        if (fileName == null) return null
+        chatRepository.getCachedThumbnail(fileName)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            val tempDir = File(cacheDir, "video_thumbs").apply { mkdirs() }
+            val ext = fileName.removeSuffix(".enc").substringAfterLast('.', "mp4")
+            val tempFile = File(tempDir, "thumb_${fileName.hashCode()}.$ext")
+            val retriever = android.media.MediaMetadataRetriever()
+            try {
+                if (!mediaStore.writeDecryptedToFile(fileName, tempFile)) return@withContext null
+                retriever.setDataSource(tempFile.absolutePath)
+                val raw = retriever.getFrameAtTime(500_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L)
+                    ?: return@withContext null
+                val maxDim = 720
+                val scaled = if (raw.width > maxDim || raw.height > maxDim) {
+                    val ratio = minOf(maxDim.toFloat() / raw.width, maxDim.toFloat() / raw.height)
+                    android.graphics.Bitmap.createScaledBitmap(
+                        raw,
+                        (raw.width * ratio).toInt().coerceAtLeast(1),
+                        (raw.height * ratio).toInt().coerceAtLeast(1),
+                        true
+                    ).also { if (it !== raw) raw.recycle() }
+                } else {
+                    raw
+                }
+                chatRepository.cacheThumbnail(fileName, scaled)
+                scaled
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+                runCatching { tempFile.delete() }
+            }
+        }
+    }
+
     fun loadDecryptedMedia(fileName: String?): ByteArray? {
         if (fileName == null) return null
         return chatRepository.getCachedMediaBytes(fileName) ?: mediaStore.readDecryptedMedia(fileName)

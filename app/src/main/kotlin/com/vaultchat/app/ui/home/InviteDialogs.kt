@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -113,7 +114,9 @@ fun CreateInviteDialog(
                             label = {
                                 Text(
                                     text = "Private",
-                                    fontWeight = if (!isGroup) FontWeight.SemiBold else FontWeight.Normal
+                                    fontWeight = if (!isGroup) FontWeight.SemiBold else FontWeight.Normal,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
                                 )
                             },
                             shape = RoundedCornerShape(20.dp),
@@ -127,7 +130,9 @@ fun CreateInviteDialog(
                             label = {
                                 Text(
                                     text = "Group",
-                                    fontWeight = if (isGroup) FontWeight.SemiBold else FontWeight.Normal
+                                    fontWeight = if (isGroup) FontWeight.SemiBold else FontWeight.Normal,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
                                 )
                             },
                             shape = RoundedCornerShape(20.dp),

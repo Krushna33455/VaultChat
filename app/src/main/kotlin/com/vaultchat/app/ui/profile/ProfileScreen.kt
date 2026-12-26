@@ -52,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,6 +94,9 @@ fun ProfileScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var profile by remember { mutableStateOf(chatRepository.getOwnerProfile()) }
+    LaunchedEffect(Unit) {
+        profile = chatRepository.getOwnerProfile()
+    }
     val fullName = profile?.fullName.orEmpty().ifBlank { "Vault User" }
     val username = profile?.username.orEmpty()
 
@@ -602,8 +606,8 @@ fun ProfileScreen(
 
     // Edit Profile Dialog (opened via "Edit Info" pill button)
     if (showEditDialog) {
-        var draftName by remember(profile) { mutableStateOf(fullName) }
-        var draftUser by remember(profile) { mutableStateOf(username) }
+        var draftName by remember(showEditDialog, profile) { mutableStateOf(profile?.fullName.orEmpty().ifBlank { "Vault User" }) }
+        var draftUser by remember(showEditDialog, profile) { mutableStateOf(profile?.username.orEmpty().removePrefix("@")) }
         AlertDialog(
             onDismissRequest = { showEditDialog = false },
             containerColor = MaterialTheme.colorScheme.background,
