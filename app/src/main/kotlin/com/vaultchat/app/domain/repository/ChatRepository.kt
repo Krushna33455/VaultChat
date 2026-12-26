@@ -1,5 +1,7 @@
 package com.vaultchat.app.domain.repository
 
+import com.vaultchat.app.core.crypto.OwnerProfileRecord
+import com.vaultchat.app.core.invite.InviteRoomRecord
 import com.vaultchat.app.data.remote.dto.EncryptedMessageEnvelopeDto
 import com.vaultchat.app.domain.model.Chat
 import com.vaultchat.app.domain.model.Message
@@ -49,6 +51,7 @@ interface ChatRepository {
     suspend fun deleteMessageForMe(messageId: String)
     suspend fun deleteMessageForEveryone(messageId: String)
     suspend fun requestResendFile(chatId: String, transferId: String)
+    suspend fun resendMessage(messageId: String): Message? = null
 
     suspend fun processIncomingEnvelope(
         envelope: EncryptedMessageEnvelopeDto,
@@ -84,17 +87,46 @@ interface ChatRepository {
     suspend fun deleteChat(chatId: String)
 
     /**
-     * Step 1 (User 1): Creates a new E2EE room and returns its shareable invite link.
+     * Step 1 (User 1): Creates a new E2EE room (PRIVATE or GROUP) and returns its shareable invite link.
      */
-    suspend fun createInviteChat(yourName: String, chatTitle: String = ""): Pair<Chat, String>
+    suspend fun createInviteChat(
+        yourName: String,
+        chatTitle: String = "",
+        roomType: String = InviteRoomRecord.ROOM_TYPE_PRIVATE,
+        expiryDurationMs: Long = 0L
+    ): Pair<Chat, String>
 
     /**
-     * Step 2 (User 2): Parses an invite link, completes ECDH key agreement, notifies User 1,
-     * and opens the live encrypted chat.
+     * Step 2 (User 2): Parses an invite link, completes key agreement with anonymous username,
+     * notifies creator, and opens the live encrypted chat.
      */
     suspend fun joinInviteChat(rawInviteLink: String, yourName: String): Chat
 
     fun getInviteLinkForChat(chatId: String): String?
+    fun getInviteRoom(chatId: String): InviteRoomRecord? = null
+
+    // Room governance (Group creator controls + Private disappearing messages)
+    suspend fun setGroupMemberCanSend(chatId: String, memberSenderId: String, canSend: Boolean) {}
+    suspend fun removeGroupMember(chatId: String, memberSenderId: String) {}
+    suspend fun terminateRoom(chatId: String) {}
+    suspend fun setPrivateMessageExpiry(chatId: String, durationMs: Long) {}
+    suspend fun purgeExpiredMessagesAndRooms() {}
+
+    // Permanent seed-based identity, QR contacts, backup/restore & local alias
+    fun getOwnerProfile(): OwnerProfileRecord? = null
+    fun getOwnerContactLink(): String? = null
+    suspend fun updateOwnerProfile(fullName: String, username: String): OwnerProfileRecord? = null
+    suspend fun addPermanentContactFromLink(rawLink: String, customName: String = ""): Chat? = null
+    fun lookupExistingContact(rawLink: String): Pair<String?, String?> = null to null
+    suspend fun updateContactCustomName(userId: String, customName: String) {}
+    suspend fun restoreAccountFromPhrase(phrase: String): OwnerProfileRecord? = null
+    suspend fun exportEncryptedBackup(passphrase: String): ByteArray = ByteArray(0)
+    suspend fun importEncryptedBackup(bytes: ByteArray, passphrase: String): OwnerProfileRecord? = null
+
+    // Configurable zero-knowledge relay server (default: https://ntfy.sh) & error reporting
+    fun getRelayServerUrl(): String = "https://ntfy.sh"
+    fun updateRelayServerUrl(url: String) {}
+    fun getLastRelayError(): String? = null
 
     suspend fun simulateIncomingEncryptedMessage(chatId: String? = null)
     suspend fun ensureInitialized()

@@ -3,6 +3,9 @@ package com.vaultchat.app.data.repository
 import android.content.Context
 import androidx.room.withTransaction
 import com.vaultchat.app.core.crypto.AesGcmCipher
+import com.vaultchat.app.core.crypto.BackupContactEntry
+import com.vaultchat.app.core.crypto.IdentitySeedManager
+import com.vaultchat.app.core.crypto.OwnerProfileRecord
 import com.vaultchat.app.core.crypto.RatchetSessionState
 import com.vaultchat.app.core.invite.InviteLinkManager
 import com.vaultchat.app.core.invite.InviteRoomRecord
@@ -78,7 +81,8 @@ class ChatRepositoryImpl(
     private val demoSeeder: DemoDataSeeder? = null,
     private val inviteLinkManager: InviteLinkManager? = null,
     private val inviteRelayClient: InviteRelayClient? = null,
-    private val aesGcmCipher: AesGcmCipher = AesGcmCipher()
+    private val aesGcmCipher: AesGcmCipher = AesGcmCipher(),
+    private val identitySeedManager: IdentitySeedManager? = null
 ) : ChatRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -86,6 +90,7 @@ class ChatRepositoryImpl(
     private var initialized = false
     private val processedInviteMsgIds = ConcurrentHashMap.newKeySet<String>()
     private val lastSyncByChatMs = ConcurrentHashMap<String, Long>()
+    private val lastPresencePingByChatMs = ConcurrentHashMap<String, Long>()
     // In-memory decrypted snapshot cache for instant zero-flash WhatsApp-style chat opening
     private val cachedChatsById = ConcurrentHashMap<String, Chat>()
     private val cachedMessagesByChatId = ConcurrentHashMap<String, List<Message>>()
@@ -107,6 +112,19 @@ class ChatRepositoryImpl(
                 override suspend fun sendSignalPacket(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
                     val blob = inviteLinkManager.encryptWirePacket(room, packet)
                     inviteRelayClient?.publish(room.topic, blob)
+                }
+
+                override suspend fun onChannelOpened(chatId: String) {
+                    val room = inviteLinkManager.getRoomByChatId(chatId) ?: return
+                    android.util.Log.i("VaultChatP2P", "DataChannel OPEN chat=$chatId peer=${room.peerDisplayName}")
+                    userDao.setPresence(room.peerUserId, true, System.currentTimeMillis())
+                    flushPendingOutgoingPackets(room)
+                }
+
+                override suspend fun onDirectPacketReceived(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
+                    if (packet.senderId == room.localSenderId) return
+                    userDao.setPresence(room.peerUserId, true, System.currentTimeMillis())
+                    handleVerifiedRoomPacket(room, packet, "P2P")
                 }
 
                 override suspend fun onProgress(
@@ -149,8 +167,7 @@ class ChatRepositoryImpl(
                                 fileSize = totalBytes,
                                 ts = System.currentTimeMillis()
                             )
-                            val blob = inviteLinkManager.encryptWirePacket(room, ack)
-                            inviteRelayClient?.publish(room.topic, blob)
+                            p2pManager?.sendDirectPacket(room, ack)
                         }
                     }
                 }
@@ -214,12 +231,20 @@ class ChatRepositoryImpl(
             scope.launch {
                 relay.incoming.collect { frame ->
                     runCatching { handleIncomingInviteFrame(frame) }
+                        .onFailure { ex ->
+                            android.util.Log.e(
+                                "VaultChatRelay",
+                                "Failed handling frame topic=${frame.topic}: ${ex.message}",
+                                ex
+                            )
+                        }
                 }
             }
             scope.launch {
                 relay.topicConnected.collect { topic ->
                     val room = inviteLinkManager?.getRoomByTopic(topic) ?: return@collect
-                    runCatching { syncPendingFiles(room.chatId) }
+                    // Share ONLY connection status (never messages or files!) via ntfy.sh
+                    sendPresencePing(room)
                 }
             }
         }
@@ -227,10 +252,29 @@ class ChatRepositoryImpl(
 
     override suspend fun ensureInitialized() = initMutex.withLock {
         if (initialized) return@withLock
-        // Subscribe to all persisted invite rooms immediately so offline messages arrive fast
-        inviteLinkManager?.getAllRooms()?.forEach { room ->
-            inviteRelayClient?.ensureSubscribed(room.topic)
+        // Load persisted custom relay URL (if configured) before opening topic sockets
+        runCatching {
+            val savedUrl = appContext?.let { java.io.File(it.noBackupFilesDir, "relay_url.txt") }
+                ?.takeIf { it.exists() }
+                ?.readText()
+                ?.trim()
+            if (!savedUrl.isNullOrBlank()) {
+                inviteRelayClient?.updateServerUrl(savedUrl)
+            }
         }
+        // Subscribe to owner's permanent public inbox + all active invite/permanent DM rooms
+        identitySeedManager?.let { seedMgr ->
+            runCatching {
+                val owner = seedMgr.getOrCreateProfile()
+                inviteRelayClient?.ensureSubscribed(owner.inboxTopic)
+            }
+        }
+        inviteLinkManager?.getAllRooms()?.forEach { room ->
+            if (!room.isTerminated && !room.isRemoved) {
+                inviteRelayClient?.ensureSubscribed(room.topic)
+            }
+        }
+        runCatching { purgeExpiredMessagesAndRooms() }
         runCatching {
             val localIdentity = encryptionRepository.getOrCreateLocalIdentity()
             val localBundle = encryptionRepository.getLocalPublicPreKeyBundle()
@@ -490,17 +534,28 @@ class ChatRepositoryImpl(
         )
     }
 
-    override suspend fun createInviteChat(yourName: String, chatTitle: String): Pair<Chat, String> {
+    override suspend fun createInviteChat(
+        yourName: String,
+        chatTitle: String,
+        roomType: String,
+        expiryDurationMs: Long
+    ): Pair<Chat, String> {
         val manager = inviteLinkManager ?: error("Invite link manager unavailable")
-        val generated = manager.createInviteRoom(creatorDisplayName = yourName, chatTitle = chatTitle)
+        val generated = manager.createInviteRoom(
+            creatorDisplayName = yourName,
+            chatTitle = chatTitle,
+            roomType = roomType,
+            expiryDurationMs = expiryDurationMs
+        )
         val room = generated.room
         val now = System.currentTimeMillis()
+        val roomLabel = if (room.isGroup) "Encrypted Group (max 12)" else "Private Invite Room"
         val peerEntity = UserEntity(
             id = room.peerUserId,
             displayName = room.peerDisplayName,
-            phoneNumber = "Invite Room",
-            about = "Waiting for peer to open invite link...",
-            avatarColorHex = 0xFF00A884,
+            phoneNumber = roomLabel,
+            about = if (room.isGroup) "Anonymous group room • creator managed" else "Waiting for peer to open invite link...",
+            avatarColorHex = if (room.isGroup) 0xFF5E35B1 else 0xFF00A884,
             isOnline = false,
             isTyping = false,
             lastSeenAt = now,
@@ -512,7 +567,7 @@ class ChatRepositoryImpl(
             safetyNumber = computeRoomSafetyCode(room.roomId, room.roomKeyBase64),
             isVerified = false
         )
-        val preview = "Invite link created — waiting for peer to join"
+        val preview = if (room.isGroup) "Group created • share link to add up to 12 members" else "Invite link created — waiting for peer to join"
         val (prevCt, prevIv) = encryptionRepository.sealForStorage(preview.toByteArray(Charsets.UTF_8))
         val chatEntity = ChatEntity(
             id = room.chatId,
@@ -610,8 +665,389 @@ class ChatRepositoryImpl(
     override fun getInviteLinkForChat(chatId: String): String? =
         inviteLinkManager?.getRoomByChatId(chatId)?.inviteLink
 
+    override fun getInviteRoom(chatId: String): InviteRoomRecord? =
+        inviteLinkManager?.getRoomByChatId(chatId)
+
+    // --- Permanent identity, QR contacts, backup/restore & custom local names ---
+
+    override fun getOwnerProfile(): OwnerProfileRecord? = identitySeedManager?.getOrCreateProfile()
+
+    override fun getOwnerContactLink(): String? = identitySeedManager?.buildContactLink()
+
+    override suspend fun updateOwnerProfile(fullName: String, username: String): OwnerProfileRecord? =
+        withContext(Dispatchers.IO) {
+            identitySeedManager?.updateProfileNames(fullName, username)
+        }
+
+    override suspend fun addPermanentContactFromLink(rawLink: String, customName: String): Chat? =
+        withContext(Dispatchers.IO) {
+            val seedMgr = identitySeedManager ?: return@withContext null
+            val manager = inviteLinkManager ?: return@withContext null
+            val owner = seedMgr.getOrCreateProfile()
+            val card = seedMgr.parseContactLink(rawLink)
+            require(card.id != owner.userId) { "You cannot add yourself as a contact" }
+
+            val room = manager.getOrCreatePermanentContactRoom(
+                localUserId = owner.userId,
+                localDisplayName = owner.fullName,
+                localEcPubBase64 = owner.ecPubBase64,
+                localEcPrivBase64 = owner.ecPrivBase64,
+                peerUserId = card.id,
+                peerDisplayName = card.n.ifBlank { card.u.ifBlank { "Vault User" } },
+                peerEcPubBase64 = card.p
+            )
+            val peerInbox = IdentitySeedManager.deriveInboxTopic(card.id, card.p)
+            val existingUser = userDao.getUserById(card.id)
+            val now = System.currentTimeMillis()
+            val peerEntity = (existingUser ?: UserEntity(
+                id = card.id,
+                displayName = card.n.ifBlank { card.u.ifBlank { "Vault User" } },
+                phoneNumber = if (card.u.isNotBlank()) "@${card.u}" else "ID: ${card.h}",
+                about = "Permanent E2EE contact • #${card.h}",
+                avatarColorHex = 0xFF008069,
+                isOnline = false,
+                isTyping = false,
+                lastSeenAt = now,
+                ecIdentityPublicKeyBase64 = card.p,
+                rsaPublicKeyBase64 = "",
+                signedPreKeyId = 1,
+                signedPreKeyPublicBase64 = card.p,
+                signedPreKeySignatureBase64 = "",
+                safetyNumber = computeRoomSafetyCode(room.roomId, room.roomKeyBase64),
+                isVerified = true,
+                username = card.u,
+                hashId = card.h,
+                customName = customName.trim(),
+                inboxTopic = peerInbox,
+                isPermanentContact = true
+            )).copy(
+                displayName = card.n.ifBlank { existingUser?.displayName ?: "Vault User" },
+                username = card.u.ifBlank { existingUser?.username.orEmpty() },
+                hashId = card.h.ifBlank { existingUser?.hashId.orEmpty() },
+                customName = customName.trim().ifEmpty { existingUser?.customName.orEmpty() },
+                inboxTopic = peerInbox,
+                isPermanentContact = true,
+                ecIdentityPublicKeyBase64 = card.p
+            )
+            val existingChat = chatDao.getChatById(room.chatId)
+            val preview = "Connected permanently via QR • #${card.h}"
+            val (prevCt, prevIv) = encryptionRepository.sealForStorage(preview.toByteArray(Charsets.UTF_8))
+            val chatEntity = existingChat ?: ChatEntity(
+                id = room.chatId,
+                peerUserId = peerEntity.id,
+                encryptedPreviewCiphertext = prevCt,
+                encryptedPreviewIv = prevIv,
+                lastMessageTimestamp = now,
+                lastMessageSenderId = null,
+                lastMessageType = null,
+                lastMessageStatus = null,
+                unreadCount = 0,
+                isArchived = false,
+                isMuted = false,
+                isPinned = false,
+                draftText = ""
+            )
+            database.withTransaction {
+                userDao.upsertUser(peerEntity)
+                chatDao.upsertChat(chatEntity)
+            }
+            inviteRelayClient?.ensureSubscribed(room.topic)
+
+            // Send encrypted CONTACT_HELLO to peer's permanent inbox so they auto-add us!
+            val helloPacket = InviteWireInnerPacket(
+                kind = "CONTACT_HELLO",
+                msgId = "hello_${owner.userId.take(12)}_${now}",
+                senderId = owner.userId,
+                senderName = owner.fullName,
+                senderEcPub = owner.ecPubBase64,
+                username = owner.username,
+                userId = owner.userId,
+                hashId = owner.hashId,
+                ts = now
+            )
+            val inboxBlob = manager.encryptForInbox(
+                senderEcPrivBase64 = owner.ecPrivBase64,
+                recipientEcPubBase64 = card.p,
+                recipientUserId = card.id,
+                packet = helloPacket
+            )
+            scope.launch { inviteRelayClient?.publish(peerInbox, inboxBlob) }
+
+            Chat(
+                id = room.chatId,
+                peerUser = peerEntity.toDomain(),
+                lastMessagePreview = preview,
+                lastMessageTimestamp = chatEntity.lastMessageTimestamp,
+                lastMessageSenderId = chatEntity.lastMessageSenderId,
+                lastMessageType = null,
+                lastMessageStatus = null,
+                unreadCount = chatEntity.unreadCount
+            ).also { cachedChatsById[it.id] = it }
+        }
+
+    override fun lookupExistingContact(rawLink: String): Pair<String?, String?> {
+        val seedMgr = identitySeedManager ?: return null to null
+        return runCatching {
+            val card = seedMgr.parseContactLink(rawLink)
+            val existingPeer = cachedChatsById.values.firstOrNull { it.peerUser.id == card.id }?.peerUser
+            val existingName = existingPeer?.let { it.customName.ifBlank { it.displayName } }
+            val qrProfileName = card.n.ifBlank { card.u }.ifBlank { null }
+            existingName to qrProfileName
+        }.getOrDefault(null to null)
+    }
+
+    override fun getRelayServerUrl(): String =
+        inviteRelayClient?.getHttpBaseUrl() ?: InviteRelayClient.DEFAULT_HTTP_URL
+
+    override fun updateRelayServerUrl(url: String) {
+        val clean = url.trim().trimEnd('/').ifEmpty { InviteRelayClient.DEFAULT_HTTP_URL }
+        val normalized = if (clean.startsWith("http://") || clean.startsWith("https://")) {
+            clean
+        } else {
+            "https://$clean"
+        }
+        runCatching {
+            appContext?.let { ctx ->
+                val file = java.io.File(ctx.noBackupFilesDir, "relay_url.txt")
+                if (normalized == InviteRelayClient.DEFAULT_HTTP_URL) {
+                    file.delete()
+                } else {
+                    file.writeText(normalized)
+                }
+            }
+        }
+        inviteRelayClient?.updateServerUrl(normalized)
+    }
+
+    override fun getLastRelayError(): String? = inviteRelayClient?.lastPublishError
+
+    override suspend fun updateContactCustomName(userId: String, customName: String) {
+        withContext(Dispatchers.IO) {
+            userDao.updateCustomName(userId, customName.trim())
+            cachedChatsById.values.filter { it.peerUser.id == userId }.forEach { chat ->
+                cachedChatsById[chat.id] = chat.copy(peerUser = chat.peerUser.copy(customName = customName.trim()))
+            }
+        }
+    }
+
+    override suspend fun restoreAccountFromPhrase(phrase: String): OwnerProfileRecord? =
+        withContext(Dispatchers.IO) {
+            val seedMgr = identitySeedManager ?: return@withContext null
+            val restored = seedMgr.restoreFromPhrase(phrase)
+            inviteRelayClient?.ensureSubscribed(restored.inboxTopic)
+            restored
+        }
+
+    override suspend fun exportEncryptedBackup(passphrase: String): ByteArray =
+        withContext(Dispatchers.IO) {
+            val seedMgr = identitySeedManager ?: error("Identity manager unavailable")
+            val contacts = userDao.getPermanentContacts().map { u ->
+                BackupContactEntry(
+                    userId = u.id,
+                    hashId = u.hashId,
+                    displayName = u.displayName,
+                    customName = u.customName,
+                    username = u.username,
+                    ecPubBase64 = u.ecIdentityPublicKeyBase64,
+                    inboxTopic = u.inboxTopic
+                )
+            }
+            seedMgr.exportEncryptedBackup(passphrase, contacts)
+        }
+
+    override suspend fun importEncryptedBackup(bytes: ByteArray, passphrase: String): OwnerProfileRecord? =
+        withContext(Dispatchers.IO) {
+            val seedMgr = identitySeedManager ?: return@withContext null
+            val manager = inviteLinkManager ?: return@withContext null
+            val (profile, contacts) = seedMgr.importEncryptedBackup(bytes, passphrase)
+            inviteRelayClient?.ensureSubscribed(profile.inboxTopic)
+            contacts.forEach { c ->
+                val link = seedMgr.buildContactLink(
+                    OwnerProfileRecord(
+                        fullName = c.displayName,
+                        username = c.username,
+                        userId = c.userId,
+                        hashId = c.hashId,
+                        ecPubBase64 = c.ecPubBase64,
+                        ecPrivBase64 = "",
+                        inboxTopic = c.inboxTopic,
+                        seedHex = "",
+                        recoveryPhrase = ""
+                    )
+                )
+                runCatching { addPermanentContactFromLink(link, c.customName) }
+            }
+            profile
+        }
+
+    // --- Room governance (Group creator controls + Private disappearing messages) ---
+
+    override suspend fun setGroupMemberCanSend(chatId: String, memberSenderId: String, canSend: Boolean) {
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(chatId) ?: return
+        if (!room.isGroup || !room.isCreator) return
+        val updated = manager.setMemberCanSend(chatId, memberSenderId, canSend) ?: return
+        val pkt = InviteWireInnerPacket(
+            kind = "MEMBER_PERMISSION",
+            msgId = "mperm_${memberSenderId}_${System.currentTimeMillis()}",
+            senderId = updated.localSenderId,
+            senderName = updated.localDisplayName,
+            targetSenderId = memberSenderId,
+            canSend = canSend,
+            ts = System.currentTimeMillis()
+        )
+        p2pManager?.sendDirectPacket(updated, pkt)
+        val targetName = updated.members.find { it.senderId == memberSenderId }?.displayName ?: "Member"
+        val notice = if (canSend) "$targetName can send messages again" else "$targetName is now read-only"
+        insertSystemMessage(chatId, notice)
+    }
+
+    override suspend fun removeGroupMember(chatId: String, memberSenderId: String) {
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(chatId) ?: return
+        if (!room.isGroup || !room.isCreator) return
+        val targetName = room.members.find { it.senderId == memberSenderId }?.displayName ?: "Member"
+        val updated = manager.removeGroupMember(chatId, memberSenderId) ?: return
+        val pkt = InviteWireInnerPacket(
+            kind = "MEMBER_REMOVED",
+            msgId = "mrem_${memberSenderId}_${System.currentTimeMillis()}",
+            senderId = updated.localSenderId,
+            senderName = updated.localDisplayName,
+            targetSenderId = memberSenderId,
+            ts = System.currentTimeMillis()
+        )
+        p2pManager?.sendDirectPacket(updated, pkt)
+        insertSystemMessage(chatId, "$targetName was removed from the group")
+    }
+
+    override suspend fun terminateRoom(chatId: String) {
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(chatId) ?: return
+        if (!room.isCreator) return
+        val pkt = InviteWireInnerPacket(
+            kind = "ROOM_TERMINATED",
+            msgId = "term_${room.roomId}_${System.currentTimeMillis()}",
+            senderId = room.localSenderId,
+            senderName = room.localDisplayName,
+            ts = System.currentTimeMillis()
+        )
+        p2pManager?.sendDirectPacket(room, pkt)
+        deleteChat(chatId)
+    }
+
+    override suspend fun setPrivateMessageExpiry(chatId: String, durationMs: Long) {
+        val manager = inviteLinkManager ?: return
+        val room = manager.getRoomByChatId(chatId) ?: return
+        if (room.isGroup) return
+        val updated = manager.setMessageExpiryDuration(chatId, durationMs) ?: return
+        val pkt = InviteWireInnerPacket(
+            kind = "MSG_EXPIRY_CHANGED",
+            msgId = "mexp_${System.currentTimeMillis()}",
+            senderId = updated.localSenderId,
+            senderName = updated.localDisplayName,
+            durationMs = durationMs,
+            ts = System.currentTimeMillis()
+        )
+        p2pManager?.sendDirectPacket(updated, pkt)
+        val notice = "${updated.localDisplayName} changed disappearing messages to ${formatExpiryLabel(durationMs)}"
+        insertSystemMessage(chatId, notice)
+    }
+
+    override suspend fun purgeExpiredMessagesAndRooms() {
+        val now = System.currentTimeMillis()
+        // 1) Purge disappeared private messages & their encrypted media files
+        val expiredMsgs = messageDao.getExpiredMessages(now)
+        if (expiredMsgs.isNotEmpty()) {
+            val files = expiredMsgs.mapNotNull { it.encryptedMediaFileName }
+            files.forEach {
+                cachedMediaBytes.remove(it)
+                cachedThumbnails.remove(it)
+            }
+            expiredMsgs.mapNotNull { it.transferId }.forEach { p2pManager?.clearTransferState(it) }
+            messageDao.deleteExpiredMessages(now)
+            mediaStore.deleteAllMedia(files)
+        }
+        // 2) Purge media & lock expired GROUP rooms
+        inviteLinkManager?.getAllRooms()?.forEach { room ->
+            if (room.isGroup && room.isExpired && !room.isTerminated) {
+                val msgs = messageDao.getMessagesByChat(room.chatId)
+                val files = msgs.mapNotNull { it.encryptedMediaFileName }
+                files.forEach {
+                    cachedMediaBytes.remove(it)
+                    cachedThumbnails.remove(it)
+                }
+                msgs.mapNotNull { it.transferId }.forEach { p2pManager?.clearTransferState(it) }
+                mediaStore.deleteAllMedia(files)
+                inviteLinkManager.markRoomTerminated(room.chatId)
+                inviteRelayClient?.unsubscribe(room.topic)
+                insertSystemMessage(room.chatId, "This group room has expired and all files were removed")
+            }
+        }
+    }
+
+    private suspend fun insertSystemMessage(chatId: String, text: String, timestamp: Long = System.currentTimeMillis()) {
+        val msgId = "sys_${UUID.randomUUID().toString().replace("-", "").take(14)}"
+        val (sealedCt, sealedIv) = encryptionRepository.sealForStorage(text.toByteArray(Charsets.UTF_8))
+        val entity = MessageEntity(
+            id = msgId,
+            chatId = chatId,
+            senderId = "system",
+            recipientId = EncryptionRepository.LOCAL_USER_ID,
+            sealedContentCiphertext = sealedCt,
+            sealedContentIv = sealedIv,
+            type = MessageType.SYSTEM.name,
+            status = MessageStatus.DELIVERED.name,
+            timestamp = timestamp,
+            isOutgoing = false,
+            encryptedMediaFileName = null,
+            mediaMimeType = null,
+            mediaDurationMs = 0L,
+            waveformCsv = "",
+            wireIvHexPrefix = "",
+            ratchetIndex = 0,
+            dhRatchetStep = 0,
+            keyExchangeMode = "System",
+            isSystemMessage = true
+        )
+        val chat = chatDao.getChatById(chatId)
+        database.withTransaction {
+            messageDao.upsertMessage(entity)
+            chatDao.updateLastMessage(
+                chatId = chatId,
+                ciphertext = sealedCt,
+                iv = sealedIv,
+                timestamp = timestamp,
+                senderId = "system",
+                type = MessageType.SYSTEM.name,
+                status = MessageStatus.DELIVERED.name,
+                unreadCount = chat?.unreadCount ?: 0
+            )
+        }
+    }
+
+    private fun formatExpiryLabel(durationMs: Long): String = when {
+        durationMs <= 0L -> "Off"
+        durationMs <= 12L * 3600_000L -> "12h"
+        durationMs <= 24L * 3600_000L -> "24h"
+        durationMs <= 7L * 24L * 3600_000L -> "7d"
+        else -> "30d"
+    }
+
     private suspend fun handleIncomingInviteFrame(frame: RelayIncomingFrame) {
         val manager = inviteLinkManager ?: return
+        val seedMgr = identitySeedManager
+        // Route permanent contact CONTACT_HELLO packets arriving on owner's public inbox topic
+        if (seedMgr != null) {
+            val owner = seedMgr.getOrCreateProfile()
+            if (frame.topic == owner.inboxTopic) {
+                val hello = manager.decryptFromInbox(owner.userId, owner.ecPrivBase64, frame.opaquePayload) ?: return
+                if (hello.senderId == owner.userId || !processedInviteMsgIds.add(hello.msgId)) return
+                if (hello.kind == "CONTACT_HELLO" && hello.userId.isNotBlank() && hello.senderEcPub.isNotBlank()) {
+                    handleIncomingContactHello(owner, hello)
+                }
+                return
+            }
+        }
         val room = manager.getRoomByTopic(frame.topic) ?: return
         val packet = manager.decryptWirePacket(room, frame.opaquePayload) ?: return
 
@@ -619,8 +1055,9 @@ class ChatRepositoryImpl(
         if (packet.senderId == room.localSenderId) return
         if (!processedInviteMsgIds.add(packet.msgId)) return
 
-        // Skip stale ephemeral signaling/sync packets replayed from relay history to avoid storms & 429s
-        val isEphemeral = packet.kind == "SYNC_PENDING" ||
+        // Skip stale ephemeral signaling/status packets replayed from relay history
+        val isEphemeral = packet.kind == "PEER_ONLINE" ||
+            packet.kind == "SYNC_PENDING" ||
             packet.kind == "RTC_OFFER" ||
             packet.kind == "RTC_ANSWER" ||
             packet.kind == "RTC_ICE" ||
@@ -635,43 +1072,176 @@ class ChatRepositoryImpl(
             }
         }
 
+        // ntfy.sh carries ONLY connection-status & WebRTC signaling (plus initial pairing).
+        // Zero messages, zero files, zero receipts are ever accepted or sent via ntfy.sh.
+        when (packet.kind) {
+            "JOIN_ACCEPT", "RTC_OFFER", "RTC_ANSWER", "RTC_ICE" -> {
+                handleVerifiedRoomPacket(room, packet, frame.opaquePayload.take(16).uppercase())
+            }
+
+            "PEER_ONLINE" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                android.util.Log.i("VaultChatP2P", "PEER_ONLINE received chat=${room.chatId}")
+                userDao.setPresence(room.peerUserId, true, System.currentTimeMillis())
+                val rtc = p2pManager ?: return
+                if (rtc.isChannelOpen(room.chatId)) {
+                    flushPendingOutgoingPackets(room)
+                } else {
+                    // Single deterministic offerer (smaller userId) avoids simultaneous double-offer glare
+                    if (room.localSenderId < room.peerUserId) {
+                        rtc.ensureConnectionAsOfferer(room)
+                    } else {
+                        sendPresencePing(room)
+                    }
+                }
+            }
+
+            else -> {
+                // Ignore any legacy message/file packets from ntfy.sh — all content is direct P2P only.
+                processedInviteMsgIds.remove(packet.msgId)
+            }
+        }
+    }
+
+    private suspend fun sendPresencePing(room: InviteRoomRecord, force: Boolean = false) {
+        val manager = inviteLinkManager ?: return
+        if (room.isTerminated || room.isRemoved || room.isExpired) return
+        val now = System.currentTimeMillis()
+        val prev = lastPresencePingByChatMs[room.chatId] ?: 0L
+        if (!force && now - prev < 15_000L) return
+        lastPresencePingByChatMs[room.chatId] = now
+        val ping = InviteWireInnerPacket(
+            kind = "PEER_ONLINE",
+            msgId = "on_${room.localSenderId}_$now",
+            senderId = room.localSenderId,
+            ts = now
+        )
+        android.util.Log.i("VaultChatP2P", "Sending PEER_ONLINE ping chat=${room.chatId} force=$force")
+        val blob = manager.encryptWirePacket(room, ping)
+        scope.launch { inviteRelayClient?.publish(room.topic, blob) }
+    }
+
+    private suspend fun hasPendingOutgoingData(chatId: String): Boolean {
+        val pendingTexts = messageDao.getMessagesByChat(chatId).any {
+            it.isOutgoing && !it.isDeleted && it.type == MessageType.TEXT.name &&
+                (it.status == MessageStatus.FAILED.name || it.status == MessageStatus.SENDING.name)
+        }
+        if (pendingTexts) return true
+        if (messageDao.getPendingOutgoingFilesForChat(chatId).isNotEmpty()) return true
+        return messageDao.getPendingIncomingFilesForChat(chatId).isNotEmpty()
+    }
+
+    private suspend fun flushPendingOutgoingPackets(room: InviteRoomRecord) {
+        val rtc = p2pManager ?: return
+        if (!rtc.isChannelOpen(room.chatId)) return
+        // 1) Flush all queued/offline encrypted TEXT messages stored locally on sender's phone
+        val pendingTexts = messageDao.getMessagesByChat(room.chatId)
+            .filter {
+                it.isOutgoing && !it.isDeleted && it.type == MessageType.TEXT.name &&
+                    (it.status == MessageStatus.FAILED.name || it.status == MessageStatus.SENDING.name)
+            }
+            .sortedBy { it.timestamp }
+        for (entity in pendingTexts) {
+            val plaintext = runCatching {
+                encryptionRepository.unsealFromStorage(entity.sealedContentCiphertext, entity.sealedContentIv)
+                    .toString(Charsets.UTF_8)
+            }.getOrDefault("")
+            val packet = InviteWireInnerPacket(
+                kind = "TEXT",
+                msgId = entity.id,
+                senderId = room.localSenderId,
+                senderName = room.localDisplayName,
+                body = plaintext,
+                seq = entity.ratchetIndex,
+                ts = entity.timestamp
+            )
+            if (rtc.sendDirectPacket(room, packet)) {
+                updateMessageStatus(entity.id, MessageStatus.SENT)
+            }
+        }
+        // 2) Re-send pending outgoing encrypted media FILE_OFFERs directly over P2P
+        val outgoingFiles = messageDao.getPendingOutgoingFilesForChat(room.chatId)
+        for (entity in outgoingFiles) {
+            val tid = entity.transferId ?: continue
+            val mediaFile = entity.encryptedMediaFileName
+            if (mediaFile != null && mediaStore.exists(mediaFile)) {
+                if (publishFileOffer(room, entity)) {
+                    updateMessageStatus(entity.id, MessageStatus.SENT)
+                    messageDao.updateFileTransferState(tid, FileTransferState.WAITING_FOR_PEER.name)
+                }
+            } else {
+                messageDao.updateFileTransferState(tid, FileTransferState.CACHE_EXPIRED.name)
+            }
+        }
+        // 3) Request/resume any pending incoming files directly over P2P
+        val incomingFiles = messageDao.getPendingIncomingFilesForChat(room.chatId)
+        for (entity in incomingFiles) {
+            val tid = entity.transferId ?: continue
+            requestFileTransfer(room.chatId, tid)
+        }
+    }
+
+    private suspend fun handleVerifiedRoomPacket(
+        room: InviteRoomRecord,
+        packet: InviteWireInnerPacket,
+        wirePreviewHex: String
+    ) {
+        val manager = inviteLinkManager ?: return
         when (packet.kind) {
             "JOIN_ACCEPT" -> {
+                if (room.isGroup && room.isCreator && room.members.size >= InviteRoomRecord.MAX_GROUP_MEMBERS &&
+                    room.members.none { it.senderId == packet.senderId }
+                ) {
+                    val fullPkt = InviteWireInnerPacket(
+                        kind = "GROUP_FULL",
+                        msgId = "gfull_${packet.senderId}",
+                        senderId = room.localSenderId,
+                        targetSenderId = packet.senderId,
+                        ts = System.currentTimeMillis()
+                    )
+                    val blob = manager.encryptWirePacket(room, fullPkt)
+                    inviteRelayClient?.publish(room.topic, blob)
+                    return
+                }
                 val paired = manager.acceptPeerJoin(room, packet) ?: return
-                val existingUser = userDao.getUserById(paired.peerUserId)
-                if (existingUser != null) {
-                    userDao.upsertUser(
-                        existingUser.copy(
-                            displayName = paired.peerDisplayName,
-                            about = "Connected via ECDH P-256 + AES-256-GCM",
-                            isOnline = true,
-                            lastSeenAt = System.currentTimeMillis(),
-                            ecIdentityPublicKeyBase64 = paired.peerEcPubBase64.orEmpty(),
-                            isVerified = true
+                if (paired.isGroup) {
+                    insertSystemMessage(paired.chatId, "${packet.senderName.ifBlank { "Member" }} joined the group", packet.ts)
+                } else {
+                    val existingUser = userDao.getUserById(paired.peerUserId)
+                    if (existingUser != null) {
+                        userDao.upsertUser(
+                            existingUser.copy(
+                                displayName = paired.peerDisplayName,
+                                about = "Connected via ECDH P-256 + AES-256-GCM",
+                                isOnline = true,
+                                lastSeenAt = System.currentTimeMillis(),
+                                ecIdentityPublicKeyBase64 = paired.peerEcPubBase64.orEmpty(),
+                                isVerified = true
+                            )
                         )
+                    }
+                    val notice = "${paired.peerDisplayName} joined securely! You can now chat."
+                    val (prevCt, prevIv) = encryptionRepository.sealForStorage(notice.toByteArray(Charsets.UTF_8))
+                    chatDao.updateLastMessage(
+                        chatId = paired.chatId,
+                        ciphertext = prevCt,
+                        iv = prevIv,
+                        timestamp = packet.ts,
+                        senderId = paired.peerUserId,
+                        type = MessageType.TEXT.name,
+                        status = MessageStatus.DELIVERED.name,
+                        unreadCount = 1
+                    )
+                    val chat = chatDao.getChatById(paired.chatId)
+                    notifier.notifyIncomingMessage(
+                        chatId = paired.chatId,
+                        senderName = paired.peerDisplayName,
+                        previewText = notice,
+                        timestamp = packet.ts,
+                        unreadCount = 1,
+                        isMuted = chat?.isMuted ?: false
                     )
                 }
-                val notice = "${paired.peerDisplayName} joined securely! You can now chat."
-                val (prevCt, prevIv) = encryptionRepository.sealForStorage(notice.toByteArray(Charsets.UTF_8))
-                chatDao.updateLastMessage(
-                    chatId = paired.chatId,
-                    ciphertext = prevCt,
-                    iv = prevIv,
-                    timestamp = packet.ts,
-                    senderId = paired.peerUserId,
-                    type = MessageType.TEXT.name,
-                    status = MessageStatus.DELIVERED.name,
-                    unreadCount = 1
-                )
-                val chat = chatDao.getChatById(paired.chatId)
-                notifier.notifyIncomingMessage(
-                    chatId = paired.chatId,
-                    senderName = paired.peerDisplayName,
-                    previewText = notice,
-                    timestamp = packet.ts,
-                    unreadCount = 1,
-                    isMuted = chat?.isMuted ?: false
-                )
             }
 
             "TEXT" -> {
@@ -698,10 +1268,14 @@ class ChatRepositoryImpl(
                     mediaMimeType = null,
                     mediaDurationMs = 0L,
                     waveformCsv = "",
-                    wireIvHexPrefix = frame.opaquePayload.take(16).uppercase(),
+                    wireIvHexPrefix = wirePreviewHex,
                     ratchetIndex = packet.seq,
                     dhRatchetStep = if (activeRoom.isPeerLinked) 1 else 0,
-                    keyExchangeMode = "InviteLink-ECDH-P256 + HKDF-SHA256 + AES-256-GCM"
+                    keyExchangeMode = if (activeRoom.isGroup) "Group-HKDF-SHA256 + AES-256-GCM" else "InviteLink-ECDH-P256 + HKDF-SHA256 + AES-256-GCM",
+                    expiresAtMs = if (!activeRoom.isGroup && activeRoom.messageExpiryMs > 0L) {
+                        packet.ts + activeRoom.messageExpiryMs
+                    } else 0L,
+                    senderDisplayName = if (activeRoom.isGroup) packet.senderName else ""
                 )
                 val chat = chatDao.getChatById(activeRoom.chatId)
                 val nextUnread = (chat?.unreadCount ?: 0) + 1
@@ -727,19 +1301,16 @@ class ChatRepositoryImpl(
                     unreadCount = nextUnread,
                     isMuted = chat?.isMuted ?: false
                 )
-                // Send encrypted DELIVERED double-tick receipt back to sender
-                scope.launch {
-                    val receiptPacket = InviteWireInnerPacket(
-                        kind = "RECEIPT",
-                        msgId = "rcpt_del_${packet.msgId}",
-                        senderId = activeRoom.localSenderId,
-                        receiptTargetMsgId = packet.msgId,
-                        receiptStatus = MessageStatus.DELIVERED.name,
-                        ts = System.currentTimeMillis()
-                    )
-                    val blob = manager.encryptWirePacket(activeRoom, receiptPacket)
-                    inviteRelayClient?.publish(activeRoom.topic, blob)
-                }
+                // Send encrypted DELIVERED double-tick receipt directly over WebRTC DataChannel
+                val receiptPacket = InviteWireInnerPacket(
+                    kind = "RECEIPT",
+                    msgId = "rcpt_del_${packet.msgId}",
+                    senderId = activeRoom.localSenderId,
+                    receiptTargetMsgId = packet.msgId,
+                    receiptStatus = MessageStatus.DELIVERED.name,
+                    ts = System.currentTimeMillis()
+                )
+                p2pManager?.sendDirectPacket(activeRoom, receiptPacket)
             }
 
             "TYPING" -> {
@@ -756,7 +1327,7 @@ class ChatRepositoryImpl(
 
             "FILE_OFFER" -> {
                 processedInviteMsgIds.remove(packet.msgId)
-                handleIncomingFileOffer(room, packet, frame.opaquePayload)
+                handleIncomingFileOffer(room, packet, wirePreviewHex)
             }
 
             "SYNC_PENDING" -> {
@@ -809,7 +1380,132 @@ class ChatRepositoryImpl(
                 processedInviteMsgIds.remove(packet.msgId)
                 handleIncomingDeleteForEveryone(room, packet)
             }
+
+            "GROUP_FULL" -> {
+                if (packet.targetSenderId == room.localSenderId) {
+                    manager.removeGroupMember(room.chatId, room.localSenderId)
+                    insertSystemMessage(room.chatId, "Group is full (max 12 members)", packet.ts)
+                }
+            }
+
+            "MEMBER_PERMISSION" -> {
+                if (packet.targetSenderId == room.localSenderId) {
+                    manager.setMemberCanSend(room.chatId, room.localSenderId, packet.canSend)
+                    val notice = if (packet.canSend) "Creator allowed you to send messages" else "Creator disabled sending messages for you"
+                    insertSystemMessage(room.chatId, notice, packet.ts)
+                } else {
+                    manager.setMemberCanSend(room.chatId, packet.targetSenderId, packet.canSend)
+                }
+            }
+
+            "MEMBER_REMOVED" -> {
+                if (packet.targetSenderId == room.localSenderId) {
+                    manager.removeGroupMember(room.chatId, room.localSenderId)
+                    insertSystemMessage(room.chatId, "You were removed from this group by the creator", packet.ts)
+                } else {
+                    manager.removeGroupMember(room.chatId, packet.targetSenderId)
+                }
+            }
+
+            "ROOM_TERMINATED" -> {
+                val msgs = messageDao.getMessagesByChat(room.chatId)
+                val files = msgs.mapNotNull { it.encryptedMediaFileName }
+                files.forEach {
+                    cachedMediaBytes.remove(it)
+                    cachedThumbnails.remove(it)
+                }
+                msgs.mapNotNull { it.transferId }.forEach { p2pManager?.clearTransferState(it) }
+                mediaStore.deleteAllMedia(files)
+                manager.markRoomTerminated(room.chatId)
+                inviteRelayClient?.unsubscribe(room.topic)
+                insertSystemMessage(room.chatId, "This room was terminated by the creator", packet.ts)
+            }
+
+            "MSG_EXPIRY_CHANGED" -> {
+                manager.setMessageExpiryDuration(room.chatId, packet.durationMs)
+                val who = packet.senderName.ifBlank { room.peerDisplayName }
+                insertSystemMessage(
+                    room.chatId,
+                    "$who changed disappearing messages to ${formatExpiryLabel(packet.durationMs)}",
+                    packet.ts
+                )
+            }
         }
+    }
+
+    private suspend fun handleIncomingContactHello(owner: OwnerProfileRecord, hello: InviteWireInnerPacket) {
+        val manager = inviteLinkManager ?: return
+        val peerInbox = IdentitySeedManager.deriveInboxTopic(hello.userId, hello.senderEcPub)
+        val room = manager.getOrCreatePermanentContactRoom(
+            localUserId = owner.userId,
+            localDisplayName = owner.fullName,
+            localEcPubBase64 = owner.ecPubBase64,
+            localEcPrivBase64 = owner.ecPrivBase64,
+            peerUserId = hello.userId,
+            peerDisplayName = hello.senderName.ifBlank { hello.username.ifBlank { "Vault User" } },
+            peerEcPubBase64 = hello.senderEcPub
+        )
+        val existingUser = userDao.getUserById(hello.userId)
+        val now = System.currentTimeMillis()
+        val peerEntity = (existingUser ?: UserEntity(
+            id = hello.userId,
+            displayName = hello.senderName.ifBlank { hello.username.ifBlank { "Vault User" } },
+            phoneNumber = if (hello.username.isNotBlank()) "@${hello.username}" else "ID: ${hello.hashId}",
+            about = "Permanent E2EE contact • #${hello.hashId}",
+            avatarColorHex = 0xFF008069,
+            isOnline = false,
+            isTyping = false,
+            lastSeenAt = now,
+            ecIdentityPublicKeyBase64 = hello.senderEcPub,
+            rsaPublicKeyBase64 = "",
+            signedPreKeyId = 1,
+            signedPreKeyPublicBase64 = hello.senderEcPub,
+            signedPreKeySignatureBase64 = "",
+            safetyNumber = computeRoomSafetyCode(room.roomId, room.roomKeyBase64),
+            isVerified = true,
+            username = hello.username,
+            hashId = hello.hashId,
+            customName = "",
+            inboxTopic = peerInbox,
+            isPermanentContact = true
+        )).copy(
+            displayName = hello.senderName.ifBlank { existingUser?.displayName ?: "Vault User" },
+            username = hello.username.ifBlank { existingUser?.username.orEmpty() },
+            hashId = hello.hashId.ifBlank { existingUser?.hashId.orEmpty() },
+            inboxTopic = peerInbox,
+            isPermanentContact = true
+        )
+        val existingChat = chatDao.getChatById(room.chatId)
+        val preview = "${peerEntity.displayName} added you securely"
+        val (prevCt, prevIv) = encryptionRepository.sealForStorage(preview.toByteArray(Charsets.UTF_8))
+        val chatEntity = existingChat ?: ChatEntity(
+            id = room.chatId,
+            peerUserId = peerEntity.id,
+            encryptedPreviewCiphertext = prevCt,
+            encryptedPreviewIv = prevIv,
+            lastMessageTimestamp = now,
+            lastMessageSenderId = null,
+            lastMessageType = null,
+            lastMessageStatus = null,
+            unreadCount = 1,
+            isArchived = false,
+            isMuted = false,
+            isPinned = false,
+            draftText = ""
+        )
+        database.withTransaction {
+            userDao.upsertUser(peerEntity)
+            chatDao.upsertChat(chatEntity)
+        }
+        inviteRelayClient?.ensureSubscribed(room.topic)
+        notifier.notifyIncomingMessage(
+            chatId = room.chatId,
+            senderName = peerEntity.displayName,
+            previewText = preview,
+            timestamp = now,
+            unreadCount = 1,
+            isMuted = chatEntity.isMuted
+        )
     }
 
     private suspend fun handleIncomingDeleteForEveryone(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
@@ -912,7 +1608,7 @@ class ChatRepositoryImpl(
             wireIvHexPrefix = opaquePayload.take(16).uppercase(),
             ratchetIndex = packet.seq,
             dhRatchetStep = if (activeRoom.isPeerLinked) 1 else 0,
-            keyExchangeMode = "InviteLink-ECDH-P256 + WebRTC-DTLS + AES-256-GCM",
+            keyExchangeMode = if (activeRoom.isGroup) "Group-HKDF-SHA256 + AES-256-GCM" else "InviteLink-ECDH-P256 + WebRTC-DTLS + AES-256-GCM",
             transferId = tid,
             originalFileName = packet.fileName.ifBlank { "file" },
             fileSizeBytes = packet.fileSize,
@@ -921,7 +1617,9 @@ class ChatRepositoryImpl(
             transferState = FileTransferState.PENDING.name,
             bytesTransferred = 0L,
             lastVerifiedChunk = 0,
-            totalChunks = totalChunks
+            totalChunks = totalChunks,
+            expiresAtMs = if (!activeRoom.isGroup && activeRoom.messageExpiryMs > 0L) packet.ts + activeRoom.messageExpiryMs else 0L,
+            senderDisplayName = if (activeRoom.isGroup) packet.senderName else ""
         )
         val chat = chatDao.getChatById(activeRoom.chatId)
         val nextUnread = (chat?.unreadCount ?: 0) + 1
@@ -1054,12 +1752,10 @@ class ChatRepositoryImpl(
             durationMs = entity.mediaDurationMs,
             waveformCsv = entity.waveformCsv
         )
-        val blob = manager.encryptWirePacket(room, packet)
-        return inviteRelayClient?.publish(room.topic, blob) ?: false
+        return p2pManager?.sendDirectPacket(room, packet) ?: false
     }
 
     private suspend fun sendFileAck(room: InviteRoomRecord, transferId: String, fileSize: Long) {
-        val manager = inviteLinkManager ?: return
         val ack = InviteWireInnerPacket(
             kind = "FILE_ACK",
             msgId = "fack_${transferId}_${System.currentTimeMillis()}",
@@ -1068,12 +1764,10 @@ class ChatRepositoryImpl(
             fileSize = fileSize,
             ts = System.currentTimeMillis()
         )
-        val blob = manager.encryptWirePacket(room, ack)
-        inviteRelayClient?.publish(room.topic, blob)
+        p2pManager?.sendDirectPacket(room, ack)
     }
 
     private suspend fun sendFileCacheExpired(room: InviteRoomRecord, transferId: String) {
-        val manager = inviteLinkManager ?: return
         val expired = InviteWireInnerPacket(
             kind = "FILE_CACHE_EXPIRED",
             msgId = "fexp_${transferId}_${System.currentTimeMillis()}",
@@ -1081,8 +1775,7 @@ class ChatRepositoryImpl(
             transferId = transferId,
             ts = System.currentTimeMillis()
         )
-        val blob = manager.encryptWirePacket(room, expired)
-        inviteRelayClient?.publish(room.topic, blob)
+        p2pManager?.sendDirectPacket(room, expired)
     }
 
     private fun mediaPreviewLabel(type: MessageType, fileName: String, caption: String): String {
@@ -1092,7 +1785,7 @@ class ChatRepositoryImpl(
             MessageType.VIDEO -> if (cleanCap.isNotEmpty()) "Video: $cleanCap" else "Video"
             MessageType.VOICE_NOTE -> cleanCap.ifEmpty { "Voice message" }
             MessageType.FILE -> if (fileName.isNotBlank()) "File: $fileName" else "File"
-            MessageType.TEXT -> cleanCap
+            MessageType.TEXT, MessageType.SYSTEM -> cleanCap
         }
     }
 
@@ -1141,8 +1834,11 @@ class ChatRepositoryImpl(
         text: String
     ): Message {
         val (room, seq) = manager.nextSequence(chatId) ?: error("Invite room not found")
+        check(!room.isTerminated && !room.isRemoved && !room.isExpired) { "This room is closed" }
+        check(room.canSendMessages) { "Only the room creator can send messages" }
         val msgId = "imsg_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val timestamp = System.currentTimeMillis()
+        val expiresAt = if (!room.isGroup && room.messageExpiryMs > 0L) timestamp + room.messageExpiryMs else 0L
         val senderId = EncryptionRepository.LOCAL_USER_ID
 
         val wirePacket = InviteWireInnerPacket(
@@ -1178,7 +1874,9 @@ class ChatRepositoryImpl(
             wireIvHexPrefix = opaqueBlob.take(16).uppercase(),
             ratchetIndex = seq,
             dhRatchetStep = if (room.isPeerLinked) 1 else 0,
-            keyExchangeMode = "InviteLink-ECDH-P256 + HKDF-SHA256 + AES-256-GCM"
+            keyExchangeMode = if (room.isGroup) "Group-HKDF-SHA256 + AES-256-GCM" else "InviteLink-ECDH-P256 + HKDF-SHA256 + AES-256-GCM",
+            expiresAtMs = expiresAt,
+            senderDisplayName = if (room.isGroup) room.localDisplayName else ""
         )
 
         database.withTransaction {
@@ -1196,10 +1894,67 @@ class ChatRepositoryImpl(
             chatDao.updateDraft(chatId, "")
         }
 
-        val ok = inviteRelayClient?.publish(room.topic, opaqueBlob) ?: false
+        val rtc = p2pManager
+        val ok = if (rtc != null) {
+            if (rtc.sendDirectPacket(room, wirePacket)) {
+                true
+            } else {
+                // Share only connection status ping on ntfy.sh & attempt direct P2P connect
+                sendPresencePing(room)
+                val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                connected && rtc.sendDirectPacket(room, wirePacket)
+            }
+        } else {
+            false
+        }
         val finalStatus = if (ok) MessageStatus.SENT else MessageStatus.FAILED
         updateMessageStatus(msgId, finalStatus)
         return entity.toDomain(text, null).copy(status = finalStatus)
+    }
+
+    override suspend fun resendMessage(messageId: String): Message? = withContext(Dispatchers.IO) {
+        val entity = messageDao.getMessageById(messageId) ?: return@withContext null
+        if (!entity.isOutgoing || entity.isDeleted) return@withContext null
+        val manager = inviteLinkManager ?: return@withContext null
+        val room = manager.getRoomByChatId(entity.chatId) ?: return@withContext null
+        check(!room.isTerminated && !room.isRemoved && !room.isExpired) { "This room is closed" }
+        check(room.canSendMessages) { "Only the room creator can send messages" }
+
+        val plaintext = runCatching {
+            encryptionRepository.unsealFromStorage(entity.sealedContentCiphertext, entity.sealedContentIv)
+                .toString(Charsets.UTF_8)
+        }.getOrDefault("")
+
+        val rtc = p2pManager
+        val connected = rtc != null && (rtc.isChannelOpen(room.chatId) || run {
+            sendPresencePing(room, force = true)
+            rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+        })
+        val ok = if (!connected || rtc == null) {
+            false
+        } else if (entity.type == MessageType.TEXT.name) {
+            val packet = InviteWireInnerPacket(
+                kind = "TEXT",
+                msgId = entity.id,
+                senderId = room.localSenderId,
+                senderName = room.localDisplayName,
+                body = plaintext,
+                seq = entity.ratchetIndex,
+                ts = entity.timestamp
+            )
+            rtc.sendDirectPacket(room, packet)
+        } else if (!entity.transferId.isNullOrBlank()) {
+            publishFileOffer(room, entity)
+        } else {
+            false
+        }
+
+        val finalStatus = if (ok) MessageStatus.SENT else MessageStatus.FAILED
+        updateMessageStatus(entity.id, finalStatus)
+        if (ok && !entity.transferId.isNullOrBlank()) {
+            messageDao.updateFileTransferState(entity.transferId, FileTransferState.WAITING_FOR_PEER.name)
+        }
+        entity.toDomain(plaintext, entity.encryptedMediaFileName).copy(status = finalStatus)
     }
 
     override suspend fun sendImageMessage(
@@ -1386,6 +2141,8 @@ class ChatRepositoryImpl(
         waveformSamples: List<Float>
     ): Message {
         val (room, seq) = manager.nextSequence(chatId) ?: error("Invite room not found")
+        check(!room.isTerminated && !room.isRemoved && !room.isExpired) { "This room is closed" }
+        check(room.canSendMessages) { "Only the room creator can send messages" }
         val ext = extensionFromMimeAndName(mimeType, fileName)
         val saved = withContext(Dispatchers.IO) {
             val input = inputStreamProvider() ?: error("Unable to read selected file")
@@ -1419,7 +2176,7 @@ class ChatRepositoryImpl(
             wireIvHexPrefix = saved.sha256Hex.take(16).uppercase(),
             ratchetIndex = seq,
             dhRatchetStep = if (room.isPeerLinked) 1 else 0,
-            keyExchangeMode = "InviteLink-ECDH-P256 + WebRTC-DTLS + AES-256-GCM",
+            keyExchangeMode = if (room.isGroup) "Group-HKDF-SHA256 + AES-256-GCM" else "InviteLink-ECDH-P256 + WebRTC-DTLS + AES-256-GCM",
             transferId = transferId,
             originalFileName = fileName,
             fileSizeBytes = saved.totalBytes,
@@ -1428,7 +2185,9 @@ class ChatRepositoryImpl(
             transferState = FileTransferState.PENDING.name,
             bytesTransferred = 0L,
             lastVerifiedChunk = 0,
-            totalChunks = saved.totalChunks
+            totalChunks = saved.totalChunks,
+            expiresAtMs = if (!room.isGroup && room.messageExpiryMs > 0L) timestamp + room.messageExpiryMs else 0L,
+            senderDisplayName = if (room.isGroup) room.localDisplayName else ""
         )
 
         processedInviteMsgIds.add(msgId)
@@ -1447,8 +2206,19 @@ class ChatRepositoryImpl(
             chatDao.updateDraft(chatId, "")
         }
 
-        // Send ONLY encrypted metadata (FILE_OFFER) — zero file bytes ever touch ntfy.sh!
-        val offerPublished = publishFileOffer(room, entity)
+        // Send FILE_OFFER strictly as encrypted binary over WebRTC DataChannel (zero bytes touch ntfy.sh)
+        val rtc = p2pManager
+        val offerPublished = if (rtc != null) {
+            if (publishFileOffer(room, entity)) {
+                true
+            } else {
+                sendPresencePing(room)
+                val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                connected && publishFileOffer(room, entity)
+            }
+        } else {
+            false
+        }
         val finalMsgStatus = if (offerPublished) MessageStatus.SENT else MessageStatus.FAILED
         val nextTransferState = if (offerPublished) FileTransferState.WAITING_FOR_PEER.name else FileTransferState.PENDING.name
         updateMessageStatus(msgId, finalMsgStatus)
@@ -1460,40 +2230,32 @@ class ChatRepositoryImpl(
     }
 
     override suspend fun syncPendingFiles(chatId: String) {
+        syncPendingFilesInternal(chatId, broadcastEmptySync = false)
+    }
+
+    private suspend fun syncPendingFilesInternal(chatId: String, broadcastEmptySync: Boolean) {
         val manager = inviteLinkManager ?: return
         val room = manager.getRoomByChatId(chatId) ?: return
         val now = System.currentTimeMillis()
         val prev = lastSyncByChatMs[chatId] ?: 0L
         if (now - prev < 30_000L) return
+
+        val outgoing = messageDao.getPendingOutgoingFilesForChat(chatId)
+        val incoming = messageDao.getPendingIncomingFilesForChat(chatId)
+        if (!broadcastEmptySync && outgoing.isEmpty() && incoming.isEmpty()) {
+            return
+        }
         lastSyncByChatMs[chatId] = now
 
-        // 1) Ask peer for any undelivered outgoing files they are holding
-        val syncPacket = InviteWireInnerPacket(
-            kind = "SYNC_PENDING",
-            msgId = "sync_${room.localSenderId}_${System.currentTimeMillis()}",
-            senderId = room.localSenderId,
-            ts = System.currentTimeMillis()
-        )
-        val blob = manager.encryptWirePacket(room, syncPacket)
-        inviteRelayClient?.publish(room.topic, blob)
-
-        // 2) Re-announce our own pending outgoing files (if local encrypted copy still exists)
-        val outgoing = messageDao.getPendingOutgoingFilesForChat(chatId)
-        for (entity in outgoing) {
-            val tid = entity.transferId ?: continue
-            val mediaFile = entity.encryptedMediaFileName
-            if (mediaFile != null && mediaStore.exists(mediaFile)) {
-                publishFileOffer(room, entity)
-            } else {
-                messageDao.updateFileTransferState(tid, FileTransferState.CACHE_EXPIRED.name)
+        // 1) If DataChannel is open, flush everything directly; otherwise share only status ping
+        val rtc = p2pManager
+        if (rtc != null && rtc.isChannelOpen(chatId)) {
+            flushPendingOutgoingPackets(room)
+        } else {
+            sendPresencePing(room, force = broadcastEmptySync)
+            if (rtc != null && (broadcastEmptySync || outgoing.isNotEmpty() || incoming.isNotEmpty())) {
+                rtc.ensureConnectionAsOfferer(room)
             }
-        }
-
-        // 3) Resume/request any pending incoming files we already know about
-        val incoming = messageDao.getPendingIncomingFilesForChat(chatId)
-        for (entity in incoming) {
-            val tid = entity.transferId ?: continue
-            requestFileTransfer(chatId, tid)
         }
     }
 
@@ -1533,9 +2295,10 @@ class ChatRepositoryImpl(
             chunkIndex = startChunk,
             ts = System.currentTimeMillis()
         )
-        val blob = manager.encryptWirePacket(room, req)
-        inviteRelayClient?.publish(room.topic, blob)
-        rtc.ensureConnectionAsOfferer(room)
+        if (!rtc.sendDirectPacket(room, req)) {
+            sendPresencePing(room)
+            rtc.ensureConnectionAsOfferer(room)
+        }
     }
 
     override suspend fun deleteLocalFileOnly(messageId: String) {
@@ -1571,8 +2334,7 @@ class ChatRepositoryImpl(
             transferId = entity.transferId.orEmpty(),
             ts = System.currentTimeMillis()
         )
-        val blob = manager.encryptWirePacket(room, deletePacket)
-        inviteRelayClient?.publish(room.topic, blob)
+        p2pManager?.sendDirectPacket(room, deletePacket)
     }
 
     override suspend fun requestResendFile(chatId: String, transferId: String) {
@@ -1592,8 +2354,10 @@ class ChatRepositoryImpl(
             transferId = transferId,
             ts = System.currentTimeMillis()
         )
-        val blob = manager.encryptWirePacket(room, resend)
-        inviteRelayClient?.publish(room.topic, blob)
+        if (p2pManager?.sendDirectPacket(room, resend) != true) {
+            sendPresencePing(room, force = true)
+            p2pManager?.ensureConnectionAsOfferer(room)
+        }
     }
 
     private suspend fun sendEncryptedPayload(
@@ -1694,7 +2458,7 @@ class ChatRepositoryImpl(
             MessageType.VIDEO -> "Video${if (decrypted.body.isNotBlank()) ": ${decrypted.body}" else ""}"
             MessageType.VOICE_NOTE -> decrypted.body.ifBlank { "Voice message" }
             MessageType.FILE -> decrypted.body.ifBlank { "File" }
-            MessageType.TEXT -> decrypted.body
+            MessageType.TEXT, MessageType.SYSTEM -> decrypted.body
         }
 
         val (sealedContent, contentIv) = encryptionRepository.sealForStorage(
@@ -1809,8 +2573,7 @@ class ChatRepositoryImpl(
                         receiptStatus = MessageStatus.READ.name,
                         ts = System.currentTimeMillis()
                     )
-                    val blob = manager.encryptWirePacket(room, rcpt)
-                    inviteRelayClient?.publish(room.topic, blob)
+                    p2pManager?.sendDirectPacket(room, rcpt)
                 }
             }
         }
@@ -1820,17 +2583,7 @@ class ChatRepositoryImpl(
         val manager = inviteLinkManager
         val room = manager?.getRoomByChatId(chatId)
         if (manager != null && room != null) {
-            scope.launch {
-                val packet = InviteWireInnerPacket(
-                    kind = "TYPING",
-                    msgId = "typ_${room.localSenderId}_${System.currentTimeMillis()}",
-                    senderId = room.localSenderId,
-                    isTyping = isTyping,
-                    ts = System.currentTimeMillis()
-                )
-                val blob = manager.encryptWirePacket(room, packet)
-                inviteRelayClient?.publish(room.topic, blob)
-            }
+            // Skip publishing ephemeral typing indicators over HTTP relay to preserve daily quota
             return
         }
         transport.sendTyping(chatId, EncryptionRepository.LOCAL_USER_ID, isTyping)

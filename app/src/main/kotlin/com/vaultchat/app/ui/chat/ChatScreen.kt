@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -67,6 +68,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -129,6 +131,10 @@ fun ChatScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var menuExpanded by remember { mutableStateOf(false) }
     var longPressedMessage by remember { mutableStateOf<Message?>(null) }
+    var showGroupManage by remember { mutableStateOf(false) }
+    var showDisappearingSheet by remember { mutableStateOf(false) }
+    var roomRefreshKey by remember { mutableIntStateOf(0) }
+    val activeRoom = remember(state.messages.size, roomRefreshKey) { viewModel.getInviteRoom() }
 
     val voiceRecorderHolder = remember { mutableStateOf<VoiceNoteRecorder?>(null) }
     fun getVoiceRecorder(): VoiceNoteRecorder =
@@ -277,7 +283,7 @@ fun ChatScreen(
                         Column(modifier = Modifier.weight(1f, fill = false)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = peer?.displayName ?: "VaultChat",
+                                    text = peer?.shownName ?: "VaultChat",
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color.White,
@@ -379,13 +385,42 @@ fun ChatScreen(
                                     viewModel.onSyncPendingFiles()
                                 }
                             )
-                            DropdownMenuItem(
-                                text = { Text("Clear chat") },
-                                onClick = {
-                                    menuExpanded = false
-                                    viewModel.onClearChat()
-                                }
-                            )
+                            if (activeRoom != null && activeRoom.isGroup && activeRoom.isCreator) {
+                                DropdownMenuItem(
+                                    text = { Text("Manage group (${activeRoom.members.size}/12)") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        showGroupManage = true
+                                    }
+                                )
+                            }
+                            if (activeRoom != null && !activeRoom.isGroup) {
+                                DropdownMenuItem(
+                                    text = { Text("Disappearing messages") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        showDisappearingSheet = true
+                                    }
+                                )
+                            }
+                            if (activeRoom == null || !activeRoom.isGroup) {
+                                DropdownMenuItem(
+                                    text = { Text("Clear chat") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        viewModel.onClearChat()
+                                    }
+                                )
+                            }
+                            if (activeRoom != null && activeRoom.isCreator && (activeRoom.isGroup || activeRoom.isPrivateInvite)) {
+                                DropdownMenuItem(
+                                    text = { Text(if (activeRoom.isGroup) "Terminate group room" else "Delete room") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        viewModel.onTerminateRoom(onNavigateBack)
+                                    }
+                                )
+                            }
                         }
                     }
                 },
@@ -475,6 +510,7 @@ fun ChatScreen(
                             },
                             onReceiveOrResumeClick = { tid -> viewModel.onReceiveOrResumeFile(tid) },
                             onRequestResendClick = { tid -> viewModel.onRequestResendFile(tid) },
+                            onResendClick = { targetMsg -> viewModel.onResendMessage(targetMsg) },
                             onBubbleClick = {
                                 if (!message.isDeleted && message.type != com.vaultchat.app.domain.model.MessageType.IMAGE) {
                                     viewModel.onInspectMessage(message)
@@ -493,7 +529,28 @@ fun ChatScreen(
                     }
                 }
 
-                ChatInputBar(
+                val lockReason = when {
+                    activeRoom?.isTerminated == true -> "This room was terminated"
+                    activeRoom?.isRemoved == true -> "You were removed from this room"
+                    activeRoom?.isExpired == true -> "This group room has expired"
+                    activeRoom?.canSendMessages == false -> "Only the room creator can send messages"
+                    else -> null
+                }
+                if (lockReason != null) {
+                    Surface(
+                        color = colors.receivedBubble,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = lockReason,
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 14.dp, horizontal = 16.dp)
+                        )
+                    }
+                } else {
+                    ChatInputBar(
                     inputText = state.inputText,
                     isRecording = state.isRecordingVoice,
                     recordingElapsedMs = state.recordingElapsedMs,
@@ -528,6 +585,7 @@ fun ChatScreen(
                         }
                     }
                 )
+                }
             }
         }
     }
@@ -584,6 +642,10 @@ fun ChatScreen(
     longPressedMessage?.let { targetMsg ->
         MessageActionsSheet(
             message = targetMsg,
+            onResend = {
+                longPressedMessage = null
+                viewModel.onResendMessage(targetMsg)
+            },
             onCopy = {
                 clipboardManager.setText(AnnotatedString(targetMsg.content))
                 longPressedMessage = null
@@ -610,12 +672,44 @@ fun ChatScreen(
             onDismiss = viewModel::onCloseFullscreenImage
         )
     }
+
+    if (showGroupManage && activeRoom != null && activeRoom.isGroup) {
+        GroupManageSheet(
+            room = activeRoom,
+            onToggleCanSend = { sid, canSend ->
+                viewModel.onToggleMemberCanSend(sid, canSend)
+                roomRefreshKey++
+            },
+            onRemoveMember = { sid ->
+                viewModel.onRemoveGroupMember(sid)
+                roomRefreshKey++
+            },
+            onTerminateRoom = {
+                showGroupManage = false
+                viewModel.onTerminateRoom(onNavigateBack)
+            },
+            onDismiss = { showGroupManage = false }
+        )
+    }
+
+    if (showDisappearingSheet && activeRoom != null && !activeRoom.isGroup) {
+        DisappearingMessagesSheet(
+            currentDurationMs = activeRoom.messageExpiryMs,
+            onSelect = { ms ->
+                showDisappearingSheet = false
+                viewModel.onSetPrivateMessageExpiry(ms)
+                roomRefreshKey++
+            },
+            onDismiss = { showDisappearingSheet = false }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MessageActionsSheet(
     message: Message,
+    onResend: () -> Unit,
     onCopy: () -> Unit,
     onInspect: () -> Unit,
     onDeleteForMe: () -> Unit,
@@ -631,6 +725,24 @@ private fun MessageActionsSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            if (message.isOutgoing && message.status == com.vaultchat.app.domain.model.MessageStatus.FAILED && !message.isDeleted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onResend)
+                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = androidx.compose.material3.MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text("Resend", fontSize = 15.sp, color = colors.textPrimary)
+                }
+            }
             if (!message.isDeleted && message.type == com.vaultchat.app.domain.model.MessageType.TEXT) {
                 Row(
                     modifier = Modifier

@@ -19,5 +19,10 @@ data class UserEntity(
     val signedPreKeyPublicBase64: String,
     val signedPreKeySignatureBase64: String,
     val safetyNumber: String,
-    val isVerified: Boolean
+    val isVerified: Boolean,
+    val username: String = "",
+    val hashId: String = "",
+    val customName: String = "",
+    val inboxTopic: String = "",
+    val isPermanentContact: Boolean = false
 )

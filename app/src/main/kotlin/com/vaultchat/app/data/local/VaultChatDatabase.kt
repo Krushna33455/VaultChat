@@ -26,7 +26,7 @@ import com.vaultchat.app.data.local.entity.UserEntity
         SkippedKeyEntity::class,
         LocalIdentityEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class VaultChatDatabase : RoomDatabase() {
@@ -59,13 +59,26 @@ abstract class VaultChatDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE users ADD COLUMN hashId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE users ADD COLUMN customName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE users ADD COLUMN inboxTopic TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE users ADD COLUMN isPermanentContact INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN expiresAtMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN isSystemMessage INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN senderDisplayName TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun create(context: Context): VaultChatDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 VaultChatDatabase::class.java,
                 DATABASE_NAME
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .fallbackToDestructiveMigration()
                 .build()
         }

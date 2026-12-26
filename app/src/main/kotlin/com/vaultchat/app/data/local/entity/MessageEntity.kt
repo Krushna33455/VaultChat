@@ -56,5 +56,9 @@ data class MessageEntity(
     val totalChunks: Int = 0,
     // WhatsApp-style deletion tombstone flags
     val isDeleted: Boolean = false,
-    val deletedByPeer: Boolean = false
+    val deletedByPeer: Boolean = false,
+    // Disappearing messages & anonymous group sender label
+    val expiresAtMs: Long = 0L,
+    val isSystemMessage: Boolean = false,
+    val senderDisplayName: String = ""
 )

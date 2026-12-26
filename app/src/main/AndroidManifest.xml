@@ -56,6 +56,16 @@
                     android:host="invite"
                     android:scheme="vaultchat" />
             </intent-filter>
+
+            <!-- Deep link for VaultChat permanent contact cards (vaultchat://contact#...) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="contact"
+                    android:scheme="vaultchat" />
+            </intent-filter>
         </activity>
 
         <!-- Dedicated crash diagnostic screen so unexpected A17 errors are copyable instead of silent exit -->

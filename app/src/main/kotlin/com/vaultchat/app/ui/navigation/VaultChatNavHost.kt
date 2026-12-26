@@ -33,6 +33,7 @@ import com.vaultchat.app.ui.chat.ChatScreen
 import com.vaultchat.app.ui.chat.ChatViewModel
 import com.vaultchat.app.ui.home.HomeScreen
 import com.vaultchat.app.ui.home.HomeViewModel
+import com.vaultchat.app.ui.profile.ProfileScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -67,6 +68,7 @@ fun VaultChatNavHost(
     val scope = rememberCoroutineScope()
     val slideProgress = remember { Animatable(0f) }
     var activeChatId by remember { mutableStateOf<String?>(null) }
+    var isProfileOpen by remember { mutableStateOf(false) }
     var isTransitioning by remember { mutableStateOf(false) }
     val currentChatVmRef = remember { arrayOfNulls<ChatViewModel>(1) }
 
@@ -110,6 +112,7 @@ fun VaultChatNavHost(
     }
 
     val onOpenChatStable = remember { { chatId: String -> openChat(chatId, animate = true) } }
+    val onOpenProfileStable = remember { { isProfileOpen = true } }
 
     LaunchedEffect(initialChatId) {
         if (!initialChatId.isNullOrBlank()) {
@@ -117,8 +120,8 @@ fun VaultChatNavHost(
         }
     }
 
-    BackHandler(enabled = activeChatId != null && !isTransitioning) {
-        closeChat()
+    BackHandler(enabled = (activeChatId != null || isProfileOpen) && !isTransitioning) {
+        if (activeChatId != null) closeChat() else isProfileOpen = false
     }
 
     val homeViewModel: HomeViewModel = viewModel(
@@ -142,7 +145,8 @@ fun VaultChatNavHost(
                 viewModel = homeViewModel,
                 incomingInviteLink = incomingInviteLink,
                 onInviteLinkConsumed = onInviteLinkConsumed,
-                isForeground = activeChatId == null,
+                isForeground = activeChatId == null && !isProfileOpen,
+                onOpenProfile = onOpenProfileStable,
                 onOpenChat = onOpenChatStable
             )
             Box(
@@ -155,6 +159,19 @@ fun VaultChatNavHost(
                         }
                     }
             )
+        }
+
+        if (isProfileOpen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                ProfileScreen(
+                    chatRepository = container.chatRepository,
+                    onNavigateBack = { isProfileOpen = false }
+                )
+            }
         }
 
         val chatId = activeChatId

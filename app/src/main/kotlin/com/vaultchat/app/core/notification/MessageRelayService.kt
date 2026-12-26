@@ -81,11 +81,16 @@ class MessageRelayService : Service() {
             runCatching { container.chatRepository.ensureInitialized() }
             while (isActive) {
                 runCatching {
+                    val ownerInbox = container.identitySeedManager.getOrCreateProfile().inboxTopic
+                    container.inviteRelayClient.ensureSubscribed(ownerInbox)
                     val rooms = container.inviteLinkManager.getAllRooms()
                     rooms.forEach { room ->
-                        container.inviteRelayClient.ensureSubscribed(room.topic)
+                        if (!room.isTerminated && !room.isRemoved) {
+                            container.inviteRelayClient.ensureSubscribed(room.topic)
+                        }
                     }
                     container.inviteRelayClient.ensureAllAlive()
+                    container.chatRepository.purgeExpiredMessagesAndRooms()
                 }
                 delay(WATCHDOG_INTERVAL_MS)
             }

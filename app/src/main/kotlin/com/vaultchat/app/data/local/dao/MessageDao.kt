@@ -95,6 +95,12 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY timestamp DESC LIMIT 1")
     suspend fun getLatestMessageForChat(chatId: String): MessageEntity?
 
+    @Query("SELECT * FROM messages WHERE expiresAtMs > 0 AND expiresAtMs <= :nowMs")
+    suspend fun getExpiredMessages(nowMs: Long): List<MessageEntity>
+
+    @Query("DELETE FROM messages WHERE expiresAtMs > 0 AND expiresAtMs <= :nowMs")
+    suspend fun deleteExpiredMessages(nowMs: Long): Int
+
     @Query("DELETE FROM messages WHERE chatId = :chatId")
     suspend fun deleteMessagesByChatId(chatId: String): Int
 }

@@ -96,15 +96,23 @@ fun HomeScreen(
     incomingInviteLink: String? = null,
     onInviteLinkConsumed: () -> Unit = {},
     isForeground: Boolean = true,
+    onOpenProfile: () -> Unit = {},
     onOpenChat: (String) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = VaultChatThemeTokens.colors
     val snackbarHostState = remember { SnackbarHostState() }
     var overflowExpanded by remember { mutableStateOf(false) }
+    var showAddContactQr by remember { mutableStateOf(false) }
+    var pendingContactLink by remember { mutableStateOf("") }
+    var contactQrError by remember { mutableStateOf<String?>(null) }
+    var renameTarget by remember { mutableStateOf<Chat?>(null) }
+    val ownerProfile = remember(isForeground) { viewModel.getOwnerProfile() }
 
     // Return to the All chats home state before allowing Back to exit the app
     val hasNonHomeState = overflowExpanded ||
+        showAddContactQr ||
+        renameTarget != null ||
         state.contextMenuChat != null ||
         state.isContactPickerVisible ||
         state.isCreateInviteVisible ||
@@ -114,6 +122,8 @@ fun HomeScreen(
     BackHandler(enabled = isForeground && hasNonHomeState) {
         when {
             overflowExpanded -> overflowExpanded = false
+            showAddContactQr -> { showAddContactQr = false; contactQrError = null }
+            renameTarget != null -> renameTarget = null
             state.contextMenuChat != null -> viewModel.onDismissContextMenu()
             state.isContactPickerVisible -> viewModel.onShowContactPicker(false)
             state.isCreateInviteVisible -> viewModel.onDismissCreateInvite()
@@ -125,7 +135,13 @@ fun HomeScreen(
 
     LaunchedEffect(incomingInviteLink) {
         if (!incomingInviteLink.isNullOrBlank()) {
-            viewModel.onOpenJoinInvite(incomingInviteLink)
+            if (incomingInviteLink.startsWith("vaultchat://contact#")) {
+                pendingContactLink = incomingInviteLink
+                contactQrError = null
+                showAddContactQr = true
+            } else {
+                viewModel.onOpenJoinInvite(incomingInviteLink)
+            }
             onInviteLinkConsumed()
         }
     }
@@ -147,27 +163,59 @@ fun HomeScreen(
             } else {
                 TopAppBar(
                     title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "VaultChat",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 22.sp,
-                                color = Color.White
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable(onClick = onOpenProfile)
+                        ) {
+                            AvatarBadge(
+                                initials = ownerProfile?.initials ?: "VC",
+                                colorHex = 0xFF00A884,
+                                size = 34.dp,
+                                showOnlineDot = false
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = "End-to-end encrypted",
-                                tint = colors.accentGreen,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = ownerProfile?.fullName?.ifBlank { "VaultChat" } ?: "VaultChat",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 18.sp,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "End-to-end encrypted",
+                                        tint = colors.accentGreen,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (!ownerProfile?.username.isNullOrBlank()) {
+                                        "@${ownerProfile?.username}"
+                                    } else {
+                                        "#${ownerProfile?.hashId.orEmpty().ifBlank { "Profile & QR" }}"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = Color.White.copy(alpha = 0.8f),
+                                    maxLines = 1
+                                )
+                            }
                         }
                     },
                     actions = {
-                        IconButton(onClick = { viewModel.onShowContactPicker(true) }) {
+                        IconButton(
+                            onClick = {
+                                pendingContactLink = ""
+                                contactQrError = null
+                                showAddContactQr = true
+                            }
+                        ) {
                             Icon(
                                 imageVector = Icons.Outlined.CameraAlt,
-                                contentDescription = "New photo chat",
+                                contentDescription = "Scan contact QR",
                                 tint = Color.White
                             )
                         }
@@ -191,14 +239,30 @@ fun HomeScreen(
                                 onDismissRequest = { overflowExpanded = false }
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("Create invite link (User 1)") },
+                                    text = { Text("Add contact (Scan QR)") },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        pendingContactLink = ""
+                                        contactQrError = null
+                                        showAddContactQr = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("My Profile & QR Code") },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onOpenProfile()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Create room (Private / Group)") },
                                     onClick = {
                                         overflowExpanded = false
                                         viewModel.onOpenCreateInvite()
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Join via invite link (User 2)") },
+                                    text = { Text("Join room via link") },
                                     onClick = {
                                         overflowExpanded = false
                                         viewModel.onOpenJoinInvite()
@@ -286,7 +350,7 @@ fun HomeScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Create Invite", color = Color.White, fontSize = 13.sp)
+                    Text("Create Room", color = Color.White, fontSize = 13.sp)
                 }
                 OutlinedButton(
                     onClick = { viewModel.onOpenJoinInvite() },
@@ -415,12 +479,85 @@ fun HomeScreen(
     }
 
     state.contextMenuChat?.let { targetChat ->
+        val room = viewModel.getInviteRoom(targetChat.id)
+        val canDelete = room == null || room.isPermanentContact || room.isCreator
+        val deleteLabel = when {
+            room?.isGroup == true -> "Terminate Group"
+            room?.isPrivateInvite == true -> "Delete Room"
+            else -> "Delete Chat"
+        }
         ChatContextMenuSheet(
             chat = targetChat,
+            canDeleteChat = canDelete,
+            deleteLabel = deleteLabel,
             onArchive = { viewModel.onToggleArchive(targetChat) },
             onMute = { viewModel.onToggleMute(targetChat) },
+            onEditContactName = {
+                viewModel.onDismissContextMenu()
+                renameTarget = targetChat
+            },
             onDeleteChat = { viewModel.onDeleteChat(targetChat) },
             onDismiss = viewModel::onDismissContextMenu
+        )
+    }
+
+    renameTarget?.let { target ->
+        var alias by remember(target.id) { mutableStateOf(target.peerUser.customName.ifBlank { target.peerUser.displayName }) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Edit contact name") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (target.peerUser.hashId.isNotBlank()) {
+                        Text(
+                            text = "Linked locally to ID #${target.peerUser.hashId}",
+                            fontSize = 12.sp,
+                            color = colors.textSecondary
+                        )
+                    }
+                    androidx.compose.material3.OutlinedTextField(
+                        value = alias,
+                        onValueChange = { alias = it },
+                        label = { Text("Custom name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.onUpdateContactCustomName(target.peerUser.id, alias)
+                    renameTarget = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showAddContactQr) {
+        AddContactQrDialog(
+            initialLink = pendingContactLink,
+            errorMessage = contactQrError,
+            lookupExistingContact = viewModel::lookupExistingContact,
+            onAddContact = { link, customName ->
+                viewModel.onAddPermanentContact(
+                    rawLink = link,
+                    customName = customName,
+                    onAdded = { chatId ->
+                        showAddContactQr = false
+                        pendingContactLink = ""
+                        contactQrError = null
+                        onOpenChat(chatId)
+                    },
+                    onError = { err -> contactQrError = err }
+                )
+            },
+            onDismiss = {
+                showAddContactQr = false
+                contactQrError = null
+            }
         )
     }
 
@@ -603,7 +740,7 @@ private fun ChatListRow(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = chat.peerUser.displayName,
+                        text = chat.peerUser.shownName,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 16.sp,
                         color = colors.textPrimary,

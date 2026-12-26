@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vaultchat.app.domain.model.FileTransferState
 import com.vaultchat.app.domain.model.Message
+import com.vaultchat.app.domain.model.MessageStatus
 import com.vaultchat.app.domain.model.MessageType
 import com.vaultchat.app.ui.components.ReceiptTicks
 import com.vaultchat.app.ui.theme.VaultChatThemeTokens
@@ -77,6 +78,7 @@ fun MessageBubble(
     onOpenMediaClick: (Message) -> Unit = {},
     onReceiveOrResumeClick: (String) -> Unit = {},
     onRequestResendClick: (String) -> Unit = {},
+    onResendClick: (Message) -> Unit = {},
     onBubbleClick: () -> Unit,
     onBubbleLongClick: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -91,6 +93,30 @@ fun MessageBubble(
 
     val timeLabel = remember(message.timestamp) {
         TIME_FORMATTER.get()?.format(Date(message.timestamp)).orEmpty()
+    }
+
+    // Centered system notice (room joins, disappearing timer changes, permission/removal updates)
+    if (message.type == MessageType.SYSTEM || message.isSystemMessage) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                color = colors.encryptionBannerBg,
+                shape = RoundedCornerShape(10.dp),
+                shadowElevation = 0.dp
+            ) {
+                Text(
+                    text = message.content,
+                    fontSize = 11.5.sp,
+                    color = colors.encryptionBannerText,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
+        return
     }
 
     // WhatsApp-style deleted message tombstone
@@ -148,11 +174,11 @@ fun MessageBubble(
         message.type == MessageType.VIDEO ||
         message.type == MessageType.FILE
 
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 2.dp),
-        horizontalArrangement = if (message.isOutgoing) Arrangement.End else Arrangement.Start
+        horizontalAlignment = if (message.isOutgoing) Alignment.End else Alignment.Start
     ) {
         Surface(
             shape = bubbleShape,
@@ -161,7 +187,13 @@ fun MessageBubble(
             modifier = Modifier
                 .widthIn(max = if (message.type == MessageType.IMAGE) 264.dp else 290.dp)
                 .combinedClickable(
-                    onClick = onBubbleClick,
+                    onClick = {
+                        if (message.isOutgoing && message.status == MessageStatus.FAILED) {
+                            onResendClick(message)
+                        } else {
+                            onBubbleClick()
+                        }
+                    },
                     onLongClick = onBubbleLongClick
                 )
         ) {
@@ -584,6 +616,15 @@ fun MessageBubble(
                     }
 
                     MessageType.TEXT -> {
+                        if (!message.isOutgoing && message.senderDisplayName.isNotBlank()) {
+                            Text(
+                                text = message.senderDisplayName,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.accentGreen
+                            )
+                            Spacer(modifier = Modifier.height(1.dp))
+                        }
                         Text(
                             text = message.content,
                             fontSize = 15.sp,
@@ -591,6 +632,8 @@ fun MessageBubble(
                             color = colors.textPrimary
                         )
                     }
+
+                    MessageType.SYSTEM -> {}
                 }
 
                 if (!isInlineCard) {
@@ -618,6 +661,27 @@ fun MessageBubble(
                         }
                     }
                 }
+            }
+        }
+        if (message.isOutgoing && message.status == MessageStatus.FAILED && !message.isDeleted) {
+            Row(
+                modifier = Modifier
+                    .padding(top = 2.dp, end = 4.dp)
+                    .combinedClickable(onClick = { onResendClick(message) }),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Resend",
+                    tint = androidx.compose.ui.graphics.Color(0xFFD93025),
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = "User offline • Resend",
+                    fontSize = 11.sp,
+                    color = androidx.compose.ui.graphics.Color(0xFFD93025)
+                )
             }
         }
     }

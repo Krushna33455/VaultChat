@@ -1,5 +1,6 @@
 package com.vaultchat.app.data.remote
 
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,15 +38,29 @@ private data class NtfyWsEvent(
 )
 
 /**
- * Zero-knowledge real-time internet relay for 2-phone invite-link chats.
+ * Zero-knowledge real-time internet relay for 2-phone invite-link chats and permanent contacts.
  * Uses opaque SHA-256 topic IDs and transmits strictly base64url AES-256-GCM ciphertext
  * over HTTPS POST + WSS WebSocket (default relay: ntfy.sh, swappable with any self-hosted server).
  */
 class InviteRelayClient(
-    private val baseHttpUrl: String = "https://ntfy.sh",
-    private val baseWsUrl: String = "wss://ntfy.sh",
+    baseHttpUrl: String = DEFAULT_HTTP_URL,
+    baseWsUrl: String = DEFAULT_WS_URL,
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) {
+    companion object {
+        const val DEFAULT_HTTP_URL = "https://ntfy.sh"
+        const val DEFAULT_WS_URL = "wss://ntfy.sh"
+        private const val TAG = "VaultChatRelay"
+    }
+
+    @Volatile
+    private var httpBase: String = baseHttpUrl.trimEnd('/')
+    @Volatile
+    private var wsBase: String = baseWsUrl.trimEnd('/')
+    @Volatile
+    var lastPublishError: String? = null
+        private set
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Dedicated WebSocket client (infinite read timeout + keepalive pings)
@@ -78,6 +93,34 @@ class InviteRelayClient(
     private val lastSeenServerTimeSec = ConcurrentHashMap<String, Long>()
     private val everConnected = ConcurrentHashMap.newKeySet<String>()
 
+    fun getHttpBaseUrl(): String = httpBase
+
+    /**
+     * Switches the relay server (e.g., to a self-hosted ntfy instance) and reconnects active topics.
+     */
+    fun updateServerUrl(rawHttpUrl: String) {
+        val clean = rawHttpUrl.trim().trimEnd('/').ifEmpty { DEFAULT_HTTP_URL }
+        val normalizedHttp = if (clean.startsWith("http://") || clean.startsWith("https://")) {
+            clean
+        } else {
+            "https://$clean"
+        }
+        val normalizedWs = normalizedHttp
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://")
+        if (normalizedHttp == httpBase) return
+        httpBase = normalizedHttp
+        wsBase = normalizedWs
+        lastPublishError = null
+        lastSeenServerTimeSec.clear()
+        everConnected.clear()
+        reconnectAttempts.clear()
+        val topics = desiredTopics.toList()
+        activeSockets.values.forEach { it.close(1000, "Relay changed") }
+        activeSockets.clear()
+        topics.forEach { openTopicSocket(it) }
+    }
+
     fun ensureSubscribed(topic: String) {
         if (!desiredTopics.add(topic) && activeSockets.containsKey(topic)) return
         openTopicSocket(topic)
@@ -103,7 +146,7 @@ class InviteRelayClient(
             "all"
         }
         val request = Request.Builder()
-            .url("$baseWsUrl/$topic/ws?since=$sinceParam")
+            .url("$wsBase/$topic/ws?since=$sinceParam")
             .build()
 
         val ws = wsClient.newWebSocket(request, object : WebSocketListener() {
@@ -133,13 +176,16 @@ class InviteRelayClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                activeSockets.remove(topic)
-                scheduleReconnect(topic)
+                if (activeSockets.remove(topic, webSocket)) {
+                    scheduleReconnect(topic)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                activeSockets.remove(topic)
-                scheduleReconnect(topic)
+                Log.w(TAG, "WS failure topic=$topic code=${response?.code} err=${t.message}")
+                if (activeSockets.remove(topic, webSocket)) {
+                    scheduleReconnect(topic)
+                }
             }
         })
         activeSockets[topic] = ws
@@ -158,20 +204,37 @@ class InviteRelayClient(
 
     suspend fun publish(topic: String, opaquePayload: String): Boolean = withContext(Dispatchers.IO) {
         repeat(2) { attempt ->
-            val result = runCatching {
+            val outcome = runCatching {
                 val request = Request.Builder()
-                    .url("$baseHttpUrl/$topic")
+                    .url("$httpBase/$topic")
                     .post(opaquePayload.toRequestBody("text/plain".toMediaType()))
                     .build()
                 postClient.newCall(request).execute().use { response ->
                     when {
-                        response.isSuccessful -> true
-                        response.code == 429 -> return@withContext false // rate-limited; don't retry-hammer
-                        else -> false
+                        response.isSuccessful -> {
+                            lastPublishError = null
+                            true
+                        }
+                        response.code == 429 -> {
+                            val errMsg = "Relay daily limit reached (HTTP 429 on $httpBase). Wait for reset or change relay server in Profile."
+                            lastPublishError = errMsg
+                            Log.w(TAG, errMsg)
+                            return@withContext false
+                        }
+                        else -> {
+                            val body = runCatching { response.body?.string().orEmpty().take(160) }.getOrDefault("")
+                            lastPublishError = "Relay error HTTP ${response.code}: $body"
+                            Log.w(TAG, "POST failed topic=$topic HTTP ${response.code}: $body")
+                            false
+                        }
                     }
                 }
-            }.getOrDefault(false)
-            if (result) return@withContext true
+            }.getOrElse { ex ->
+                lastPublishError = "Network error: ${ex.message ?: ex::class.simpleName}"
+                Log.w(TAG, "POST exception topic=$topic: ${ex.message}")
+                false
+            }
+            if (outcome) return@withContext true
             if (attempt == 0) delay(1_200L)
         }
         false

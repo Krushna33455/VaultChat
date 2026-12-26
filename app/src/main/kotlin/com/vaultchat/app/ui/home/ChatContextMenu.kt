@@ -12,8 +12,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -43,8 +44,11 @@ import com.vaultchat.app.ui.theme.VaultDangerRed
 @Composable
 fun ChatContextMenuSheet(
     chat: Chat,
+    canDeleteChat: Boolean = true,
+    deleteLabel: String = "Delete Chat",
     onArchive: () -> Unit,
     onMute: () -> Unit,
+    onEditContactName: () -> Unit = {},
     onDeleteChat: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -70,13 +74,17 @@ fun ChatContextMenuSheet(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = chat.peerUser.displayName,
+                        text = chat.peerUser.shownName,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 16.sp,
                         color = colors.textPrimary
                     )
                     Text(
-                        text = "End-to-end encrypted conversation",
+                        text = if (chat.peerUser.hashId.isNotBlank()) {
+                            "ID #${chat.peerUser.hashId}"
+                        } else {
+                            "End-to-end encrypted conversation"
+                        },
                         fontSize = 12.sp,
                         color = colors.textSecondary
                     )
@@ -111,12 +119,22 @@ fun ChatContextMenuSheet(
             )
 
             ContextActionRow(
-                icon = Icons.Outlined.DeleteOutline,
-                label = "Delete Chat",
-                subtitle = "Permanently delete this chat and its encrypted history",
-                tint = VaultDangerRed,
-                onClick = onDeleteChat
+                icon = Icons.Outlined.Edit,
+                label = "Edit contact name",
+                subtitle = "Set a local nickname linked to this user's ID",
+                tint = colors.textPrimary,
+                onClick = onEditContactName
             )
+
+            if (canDeleteChat) {
+                ContextActionRow(
+                    icon = Icons.Outlined.DeleteOutline,
+                    label = deleteLabel,
+                    subtitle = "Permanently delete this room and its encrypted history",
+                    tint = VaultDangerRed,
+                    onClick = onDeleteChat
+                )
+            }
         }
     }
 }

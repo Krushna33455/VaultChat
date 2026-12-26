@@ -67,7 +67,9 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         deepLinkChatId = intent.getStringExtra(VaultChatNotifier.EXTRA_CHAT_ID)
         val uriString = intent.data?.toString()
-        if (!uriString.isNullOrBlank() && uriString.startsWith("vaultchat://invite#")) {
+        if (!uriString.isNullOrBlank() &&
+            (uriString.startsWith("vaultchat://invite#") || uriString.startsWith("vaultchat://contact#"))
+        ) {
             pendingInviteLink = uriString
         }
     }

@@ -1,9 +1,8 @@
 package com.vaultchat.app.data.local.dao
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import com.vaultchat.app.data.local.entity.UserEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -21,10 +20,10 @@ interface UserDao {
     @Query("SELECT * FROM users")
     suspend fun getAllUsers(): List<UserEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertUser(user: UserEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertUsers(users: List<UserEntity>)
 
     @Query("UPDATE users SET isTyping = :isTyping WHERE id = :userId")
@@ -35,4 +34,10 @@ interface UserDao {
 
     @Query("UPDATE users SET isVerified = :isVerified WHERE id = :userId")
     suspend fun setVerified(userId: String, isVerified: Boolean)
+
+    @Query("UPDATE users SET customName = :customName WHERE id = :userId")
+    suspend fun updateCustomName(userId: String, customName: String)
+
+    @Query("SELECT * FROM users WHERE isPermanentContact = 1")
+    suspend fun getPermanentContacts(): List<UserEntity>
 }

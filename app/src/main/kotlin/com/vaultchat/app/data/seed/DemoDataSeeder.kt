@@ -231,7 +231,7 @@ class DemoDataSeeder(
                     MessageType.IMAGE -> "image/png"
                     MessageType.VIDEO -> "video/mp4"
                     MessageType.FILE -> "application/octet-stream"
-                    MessageType.TEXT -> null
+                    MessageType.TEXT, MessageType.SYSTEM -> null
                 },
                 mediaDurationMs = durationMs,
                 waveformCsv = waveform,

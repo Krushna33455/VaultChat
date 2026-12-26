@@ -2,11 +2,10 @@ package com.vaultchat.app.data.local.dao
 
 import androidx.room.Dao
 import androidx.room.Embedded
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Relation
 import androidx.room.Transaction
+import androidx.room.Upsert
 import com.vaultchat.app.data.local.entity.ChatEntity
 import com.vaultchat.app.data.local.entity.UserEntity
 import kotlinx.coroutines.flow.Flow
@@ -39,10 +38,10 @@ interface ChatDao {
     @Query("SELECT COUNT(*) FROM chats")
     suspend fun countChats(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertChat(chat: ChatEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertChats(chats: List<ChatEntity>)
 
     @Query("UPDATE chats SET isArchived = :archived WHERE id = :chatId")

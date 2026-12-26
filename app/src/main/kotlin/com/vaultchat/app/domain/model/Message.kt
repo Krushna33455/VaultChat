@@ -5,7 +5,8 @@ enum class MessageType {
     IMAGE,
     VIDEO,
     VOICE_NOTE,
-    FILE
+    FILE,
+    SYSTEM
 }
 
 enum class MessageStatus {
@@ -57,5 +58,9 @@ data class Message(
     val totalChunks: Int = 0,
     // WhatsApp-style deletion state
     val isDeleted: Boolean = false,
-    val deletedByPeer: Boolean = false
+    val deletedByPeer: Boolean = false,
+    // Disappearing messages & group sender attribution
+    val expiresAtMs: Long = 0L,
+    val isSystemMessage: Boolean = false,
+    val senderDisplayName: String = ""
 )

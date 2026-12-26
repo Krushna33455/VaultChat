@@ -198,8 +198,41 @@ class HomeViewModel(
     fun onDeleteChat(chat: Chat) {
         contextMenuChatId.value = null
         viewModelScope.launch {
-            chatRepository.deleteChat(chat.id)
-            snackbarMessage.value = "Deleted chat with ${chat.peerUser.displayName}"
+            val room = chatRepository.getInviteRoom(chat.id)
+            if (room != null && room.isCreator && (room.isGroup || room.isPrivateInvite)) {
+                chatRepository.terminateRoom(chat.id)
+                snackbarMessage.value = "Room terminated"
+            } else {
+                chatRepository.deleteChat(chat.id)
+                snackbarMessage.value = "Deleted chat with ${chat.peerUser.shownName}"
+            }
+        }
+    }
+
+    fun getInviteRoom(chatId: String) = chatRepository.getInviteRoom(chatId)
+    fun getOwnerProfile() = chatRepository.getOwnerProfile()
+
+    fun onUpdateContactCustomName(userId: String, customName: String) {
+        viewModelScope.launch {
+            chatRepository.updateContactCustomName(userId, customName)
+            snackbarMessage.value = "Contact name updated"
+        }
+    }
+
+    fun lookupExistingContact(rawLink: String): Pair<String?, String?> =
+        chatRepository.lookupExistingContact(rawLink)
+
+    fun onAddPermanentContact(rawLink: String, customName: String, onAdded: (String) -> Unit, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.addPermanentContactFromLink(rawLink, customName)
+                    ?: error("Permanent contacts unavailable")
+            }.onSuccess { chat ->
+                snackbarMessage.value = "Added ${chat.peerUser.shownName}"
+                onAdded(chat.id)
+            }.onFailure {
+                onError(it.message ?: "Invalid contact QR code")
+            }
         }
     }
 
@@ -226,10 +259,10 @@ class HomeViewModel(
         isCreateInviteVisible.value = false
     }
 
-    fun onCreateInvite(yourName: String, chatTitle: String) {
+    fun onCreateInvite(yourName: String, chatTitle: String, roomType: String, expiryDurationMs: Long) {
         viewModelScope.launch {
             runCatching {
-                chatRepository.createInviteChat(yourName, chatTitle)
+                chatRepository.createInviteChat(yourName, chatTitle, roomType, expiryDurationMs)
             }.onSuccess { (chat, link) ->
                 generatedInviteChatId.value = chat.id
                 generatedInviteLink.value = link

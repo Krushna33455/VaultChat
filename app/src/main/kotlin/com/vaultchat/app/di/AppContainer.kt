@@ -5,6 +5,7 @@ import com.vaultchat.app.BuildConfig
 import com.vaultchat.app.core.crypto.AesGcmCipher
 import com.vaultchat.app.core.crypto.AndroidKeystoreMasterKeyProvider
 import com.vaultchat.app.core.crypto.DoubleRatchetEngine
+import com.vaultchat.app.core.crypto.IdentitySeedManager
 import com.vaultchat.app.core.crypto.KeyExchangeManager
 import com.vaultchat.app.core.crypto.MasterKeyProvider
 import com.vaultchat.app.core.invite.InviteLinkManager
@@ -56,6 +57,12 @@ class AppContainer(context: Context) {
     val mediaStore: EncryptedMediaStore = AndroidEncryptedMediaStore(appContext.filesDir, masterKeyProvider)
     val notifier: MessageAlertNotifier = VaultChatNotifier(appContext)
 
+    val identitySeedManager: IdentitySeedManager = IdentitySeedManager(
+        storageFile = File(appContext.noBackupFilesDir, "owner_profile.enc"),
+        masterKeyProvider = masterKeyProvider,
+        aesGcmCipher = aesGcmCipher,
+        json = json
+    )
     val inviteLinkManager: InviteLinkManager = InviteLinkManager(
         storageFile = File(appContext.noBackupFilesDir, "invite_rooms.enc"),
         masterKeyProvider = masterKeyProvider,
@@ -112,7 +119,8 @@ class AppContainer(context: Context) {
         demoSeeder = demoSeeder,
         inviteLinkManager = inviteLinkManager,
         inviteRelayClient = inviteRelayClient,
-        aesGcmCipher = aesGcmCipher
+        aesGcmCipher = aesGcmCipher,
+        identitySeedManager = identitySeedManager
     )
 
     val observeChatsUseCase = ObserveChatsUseCase(chatRepository)

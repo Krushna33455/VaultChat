@@ -24,13 +24,16 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -44,24 +47,36 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vaultchat.app.core.invite.InviteRoomRecord
 import com.vaultchat.app.ui.theme.VaultChatThemeTokens
 
 @Composable
 fun CreateInviteDialog(
     generatedLink: String?,
     generatedChatId: String?,
-    onCreate: (yourName: String, chatTitle: String) -> Unit,
+    onCreate: (yourName: String, chatTitle: String, roomType: String, expiryDurationMs: Long) -> Unit,
     onOpenChat: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = VaultChatThemeTokens.colors
     val context = LocalContext.current
-    var yourName by remember { mutableStateOf("User 1") }
+    var yourName by remember { mutableStateOf("") }
     var chatTitle by remember { mutableStateOf("") }
+    var roomType by remember { mutableStateOf(InviteRoomRecord.ROOM_TYPE_PRIVATE) }
+    var expiryMs by remember { mutableLongStateOf(24L * 3600_000L) }
     var copied by remember { mutableStateOf(false) }
+
+    val isGroup = roomType == InviteRoomRecord.ROOM_TYPE_GROUP
+    val expiryOptions = listOf(
+        "12h" to 12L * 3600_000L,
+        "24h" to 24L * 3600_000L,
+        "7d" to 7L * 24L * 3600_000L,
+        "30d" to 30L * 24L * 3600_000L
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
@@ -72,7 +87,7 @@ fun CreateInviteDialog(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (generatedLink == null) "Create Encrypted Invite" else "Invite Link Ready",
+                    text = if (generatedLink == null) "Create Encrypted Room" else "Room Link Ready",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -81,26 +96,67 @@ fun CreateInviteDialog(
         text = {
             if (generatedLink == null) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = !isGroup,
+                            onClick = { roomType = InviteRoomRecord.ROOM_TYPE_PRIVATE },
+                            label = { Text("Private (2)") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = isGroup,
+                            onClick = { roomType = InviteRoomRecord.ROOM_TYPE_GROUP },
+                            label = { Text("Group (≤12)") },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     Text(
-                        text = "Generates a one-time ECDH P-256 + AES-256-GCM invite link. Send it to User 2 — only the two of you can read messages.",
-                        fontSize = 13.sp,
+                        text = if (isGroup) {
+                            "Anonymous group (up to 12 people). Expires automatically; creator controls permissions, removal & termination."
+                        } else {
+                            "Confidential 2-person room with no room expiry. Both can clear chat & change disappearing message timer; only creator can delete room."
+                        },
+                        fontSize = 12.sp,
                         color = colors.textSecondary
                     )
                     OutlinedTextField(
                         value = yourName,
                         onValueChange = { yourName = it },
-                        label = { Text("Your display name") },
+                        label = { Text("Anonymous username") },
+                        placeholder = { Text("e.g. Ghost") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = chatTitle,
                         onValueChange = { chatTitle = it },
-                        label = { Text("Chat label (optional)") },
-                        placeholder = { Text("e.g. Private Chat") },
+                        label = { Text(if (isGroup) "Group name" else "Chat label (optional)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (isGroup) {
+                        Text(
+                            text = "Group Expiry",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textPrimary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            expiryOptions.forEach { (label, ms) ->
+                                FilterChip(
+                                    selected = expiryMs == ms,
+                                    onClick = { expiryMs = ms },
+                                    label = { Text(label, fontSize = 11.5.sp) }
+                                )
+                            }
+                        }
+                    }
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -165,8 +221,15 @@ fun CreateInviteDialog(
         confirmButton = {
             if (generatedLink == null) {
                 Button(
-                    onClick = { onCreate(yourName, chatTitle) },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.topBarContainer)
+                    onClick = {
+                        onCreate(
+                            yourName.trim().ifEmpty { "Creator" },
+                            chatTitle.trim(),
+                            roomType,
+                            if (isGroup) expiryMs else 0L
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                 ) {
                     Text("Generate Link", color = Color.White)
                 }
@@ -204,6 +267,7 @@ fun JoinInviteDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.background,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
@@ -226,7 +290,8 @@ fun JoinInviteDialog(
                 OutlinedTextField(
                     value = yourName,
                     onValueChange = { yourName = it },
-                    label = { Text("Your display name") },
+                    label = { Text("Anonymous username") },
+                    placeholder = { Text("e.g. Shadow") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

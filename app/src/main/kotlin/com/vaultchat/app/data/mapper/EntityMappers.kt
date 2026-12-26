@@ -25,7 +25,12 @@ fun UserEntity.toDomain(): User = User(
     signedPreKeyPublicBase64 = signedPreKeyPublicBase64,
     signedPreKeySignatureBase64 = signedPreKeySignatureBase64,
     safetyNumber = safetyNumber,
-    isVerified = isVerified
+    isVerified = isVerified,
+    username = username,
+    hashId = hashId,
+    customName = customName,
+    inboxTopic = inboxTopic,
+    isPermanentContact = isPermanentContact
 )
 
 fun User.toEntity(): UserEntity = UserEntity(
@@ -43,7 +48,12 @@ fun User.toEntity(): UserEntity = UserEntity(
     signedPreKeyPublicBase64 = signedPreKeyPublicBase64,
     signedPreKeySignatureBase64 = signedPreKeySignatureBase64,
     safetyNumber = safetyNumber,
-    isVerified = isVerified
+    isVerified = isVerified,
+    username = username,
+    hashId = hashId,
+    customName = customName,
+    inboxTopic = inboxTopic,
+    isPermanentContact = isPermanentContact
 )
 
 fun ChatWithPeer.toDomain(
@@ -99,5 +109,8 @@ fun MessageEntity.toDomain(
     lastVerifiedChunk = lastVerifiedChunk,
     totalChunks = totalChunks,
     isDeleted = isDeleted,
-    deletedByPeer = deletedByPeer
+    deletedByPeer = deletedByPeer,
+    expiresAtMs = expiresAtMs,
+    isSystemMessage = isSystemMessage,
+    senderDisplayName = senderDisplayName
 )

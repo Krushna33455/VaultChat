@@ -15,10 +15,18 @@ data class User(
     val signedPreKeyPublicBase64: String = "",
     val signedPreKeySignatureBase64: String = "",
     val safetyNumber: String = "",
-    val isVerified: Boolean = false
+    val isVerified: Boolean = false,
+    val username: String = "",
+    val hashId: String = "",
+    val customName: String = "",
+    val inboxTopic: String = "",
+    val isPermanentContact: Boolean = false
 ) {
+    val shownName: String
+        get() = customName.trim().ifEmpty { displayName }
+
     val initials: String
-        get() = displayName
+        get() = shownName
             .trim()
             .split(Regex("\\s+"))
             .filter { it.isNotEmpty() }

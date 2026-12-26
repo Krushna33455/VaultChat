@@ -18,12 +18,23 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
+data class RoomMember(
+    val senderId: String,
+    val displayName: String,
+    val ecPubBase64: String = "",
+    val canSendMessages: Boolean = true,
+    val joinedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
 data class InviteLinkPayload(
     val v: Int = 1,
     val r: String, // roomId (base64url)
     val k: String, // 256-bit roomMasterKey (base64url)
     val p: String, // creator ECDH P-256 X.509 public key (base64url)
-    val n: String  // creator display name
+    val n: String, // creator display name
+    val t: String = "P", // "P" = private (2 users), "G" = group (up to 12 users)
+    val exp: Long = 0L // group room expiry epoch ms (0 = no room expiry for private)
 )
 
 @Serializable
@@ -44,12 +55,32 @@ data class InviteRoomRecord(
     val sharedRootKeyBase64: String? = null,
     val inviteLink: String,
     val sendCounter: Int = 0,
-    val createdAt: Long = System.currentTimeMillis()
-)
+    val createdAt: Long = System.currentTimeMillis(),
+    // Room mode & lifecycle
+    val roomType: String = ROOM_TYPE_PRIVATE, // PRIVATE | GROUP | PERMANENT
+    val expiresAtMs: Long = 0L, // Group expiry (12h, 24h, 7d, 30d); 0 for PRIVATE/PERMANENT
+    val messageExpiryMs: Long = 0L, // Private disappearing msg duration (0=off, 12h, 24h, 7d)
+    val isTerminated: Boolean = false,
+    val isRemoved: Boolean = false,
+    val canSendMessages: Boolean = true,
+    val members: List<RoomMember> = emptyList()
+) {
+    val isGroup: Boolean get() = roomType == ROOM_TYPE_GROUP
+    val isPrivateInvite: Boolean get() = roomType == ROOM_TYPE_PRIVATE
+    val isPermanentContact: Boolean get() = roomType == ROOM_TYPE_PERMANENT
+    val isExpired: Boolean get() = expiresAtMs > 0L && System.currentTimeMillis() >= expiresAtMs
+
+    companion object {
+        const val ROOM_TYPE_PRIVATE = "PRIVATE"
+        const val ROOM_TYPE_GROUP = "GROUP"
+        const val ROOM_TYPE_PERMANENT = "PERMANENT"
+        const val MAX_GROUP_MEMBERS = 12
+    }
+}
 
 @Serializable
 data class InviteWireInnerPacket(
-    val kind: String, // JOIN_ACCEPT | TEXT | TYPING | RECEIPT | FILE_OFFER | SYNC_PENDING | FILE_REQUEST | FILE_ACK | FILE_RESEND_REQUEST | FILE_CACHE_EXPIRED | DELETE_FOR_EVERYONE | RTC_OFFER | RTC_ANSWER | RTC_ICE
+    val kind: String, // JOIN_ACCEPT | TEXT | TYPING | RECEIPT | FILE_OFFER | SYNC_PENDING | FILE_REQUEST | FILE_ACK | FILE_RESEND_REQUEST | FILE_CACHE_EXPIRED | DELETE_FOR_EVERYONE | RTC_OFFER | RTC_ANSWER | RTC_ICE | CONTACT_HELLO | GROUP_FULL | MEMBER_PERMISSION | MEMBER_REMOVED | ROOM_TERMINATED | MSG_EXPIRY_CHANGED
     val msgId: String,
     val senderId: String,
     val senderName: String = "",
@@ -73,7 +104,14 @@ data class InviteWireInnerPacket(
     val durationMs: Long = 0L,
     val waveformCsv: String = "",
     val sdpOrIce: String = "",
-    val sessionNonce: String = ""
+    val sessionNonce: String = "",
+    // Room governance, group permissions, disappearing msgs, & permanent contact hello
+    val targetSenderId: String = "",
+    val canSend: Boolean = true,
+    val expiresAtMs: Long = 0L,
+    val username: String = "",
+    val userId: String = "",
+    val hashId: String = ""
 )
 
 data class GeneratedInvite(
@@ -83,17 +121,10 @@ data class GeneratedInvite(
 
 /**
  * Creates, parses, persists (MasterKeyProvider-sealed), and encrypts/decrypts packets
- * for 1-to-1 invite-link E2EE chats.
- *
- * Security model:
- * - Secret 256-bit roomKey lives strictly in the URL `#fragment` (never sent to HTTP servers).
- * - Relay topic is an opaque SHA-256 hash of (roomId, roomKey); servers never see roomId/names.
- * - Initial JOIN_ACCEPT is AES-256-GCM encrypted under HKDF(roomKey, "handshake").
- * - After BOTH users exchange ECDH P-256 public keys, all chat traffic is AES-256-GCM encrypted
- *   with unique per-message keys derived from HKDF(salt = roomKey, ikm = ECDH(privA, pubB)) +
- *   per-message (seq, msgId, senderId) KDF ratcheting + fresh 96-bit IV + authenticated AAD.
- * - First-join peer lock binds the room to User 2's EC public key so later link interceptors
- *   cannot hijack or decrypt the conversation.
+ * for:
+ * - Anonymous 2-person Private invite rooms (no room expiry, disappearing msg timer, creator-only delete)
+ * - Anonymous Group invite rooms (max 12 members, 12h/24h/7d/30d expiry, creator controls permissions/removal/terminate)
+ * - Permanent QR-scanned Contact DM rooms (deterministic pairwise ECDH room topic & root key)
  */
 class InviteLinkManager(
     private val storageFile: File,
@@ -109,6 +140,7 @@ class InviteLinkManager(
         private val ROOT_INFO = "VaultChat_InviteRoot_v1".toByteArray(Charsets.UTF_8)
         private val MSG_INFO_PREFIX = "VaultChat_InviteMsg_v1|".toByteArray(Charsets.UTF_8)
         private val P2P_FILE_INFO_PREFIX = "VaultChat_P2pFile_v1|".toByteArray(Charsets.UTF_8)
+        private val PERM_ROOT_INFO = "VaultChat_PermanentDm_v1".toByteArray(Charsets.UTF_8)
     }
 
     private val secureRandom = SecureRandom()
@@ -144,12 +176,15 @@ class InviteLinkManager(
     }
 
     /**
-     * Step 1 (User 1): Create a new private room and generate an invite link.
+     * Step 1 (Creator): Create either a PRIVATE (2-user, no expiry) or GROUP (up to 12 users, expiring) room.
      */
     fun createInviteRoom(
         creatorDisplayName: String,
-        chatTitle: String = ""
+        chatTitle: String = "",
+        roomType: String = InviteRoomRecord.ROOM_TYPE_PRIVATE,
+        expiryDurationMs: Long = 0L
     ): GeneratedInvite = synchronized(lock) {
+        val isGroup = roomType == InviteRoomRecord.ROOM_TYPE_GROUP
         val roomIdBytes = ByteArray(16).also { secureRandom.nextBytes(it) }
         val roomKeyBytes = ByteArray(32).also { secureRandom.nextBytes(it) }
         val roomId = b64UrlEnc.encodeToString(roomIdBytes)
@@ -158,27 +193,47 @@ class InviteLinkManager(
         val localEc = keyExchangeManager.generateEcKeyPair()
         val localEcPubB64 = b64UrlEnc.encodeToString(localEc.publicKeyBytes)
         val localEcPrivB64 = b64UrlEnc.encodeToString(localEc.privateKeyBytes)
-        val cleanName = creatorDisplayName.trim().ifEmpty { "User 1" }
-        val pendingPeerLabel = chatTitle.trim().ifEmpty { "Encrypted Invite Chat" }
+        val cleanName = creatorDisplayName.trim().ifEmpty { "Creator" }
+        val defaultTitle = if (isGroup) "Encrypted Group" else "Private Encrypted Chat"
+        val pendingPeerLabel = chatTitle.trim().ifEmpty { defaultTitle }
+        val expiresAt = if (isGroup && expiryDurationMs > 0L) {
+            System.currentTimeMillis() + expiryDurationMs
+        } else {
+            0L
+        }
 
         val payload = InviteLinkPayload(
             v = 1,
             r = roomId,
             k = roomKeyB64,
             p = localEcPubB64,
-            n = cleanName
+            n = cleanName,
+            t = if (isGroup) "G" else "P",
+            exp = expiresAt
         )
         val encodedPayload = b64UrlEnc.encodeToString(json.encodeToString(payload).toByteArray(Charsets.UTF_8))
         val inviteLink = "$INVITE_PREFIX$encodedPayload"
 
         val chatId = "invite_${topic.removePrefix("vc_").take(16)}"
         val peerUserId = "peer_$chatId"
+        val creatorSenderId = "dev_${UUID.randomUUID().toString().take(8)}"
+        val groupRootKeyB64 = if (isGroup) {
+            val gk = HkdfSha256.deriveKey(
+                salt = roomId.toByteArray(Charsets.UTF_8),
+                ikm = roomKeyBytes,
+                info = ROOT_INFO,
+                outputLength = 32
+            )
+            b64UrlEnc.encodeToString(gk).also { HkdfSha256.zeroize(gk) }
+        } else {
+            null
+        }
         val room = InviteRoomRecord(
             chatId = chatId,
             roomId = roomId,
             topic = topic,
             roomKeyBase64 = roomKeyB64,
-            localSenderId = "dev_${UUID.randomUUID().toString().take(8)}",
+            localSenderId = creatorSenderId,
             localDisplayName = cleanName,
             localEcPubBase64 = localEcPubB64,
             localEcPrivBase64 = localEcPrivB64,
@@ -186,9 +241,14 @@ class InviteLinkManager(
             peerEcPubBase64 = null,
             peerUserId = peerUserId,
             isCreator = true,
-            isPeerLinked = false,
-            sharedRootKeyBase64 = null,
-            inviteLink = inviteLink
+            isPeerLinked = isGroup,
+            sharedRootKeyBase64 = groupRootKeyB64,
+            inviteLink = inviteLink,
+            roomType = if (isGroup) InviteRoomRecord.ROOM_TYPE_GROUP else InviteRoomRecord.ROOM_TYPE_PRIVATE,
+            expiresAtMs = expiresAt,
+            members = if (isGroup) {
+                listOf(RoomMember(creatorSenderId, cleanName, localEcPubB64, canSendMessages = true))
+            } else emptyList()
         )
         roomsByChatId[room.chatId] = room
         roomsByTopic[room.topic] = room
@@ -197,8 +257,7 @@ class InviteLinkManager(
     }
 
     /**
-     * Step 2 (User 2): Parse an invite link, compute ECDH shared root key with User 1,
-     * and return both the persisted room record and the encrypted JOIN_ACCEPT packet to publish.
+     * Step 2 (Joiner): Parse a PRIVATE or GROUP invite link with an anonymous username.
      */
     fun joinFromInviteLink(
         rawInput: String,
@@ -211,41 +270,60 @@ class InviteLinkManager(
         val payload = json.decodeFromString<InviteLinkPayload>(payloadJson)
         require(payload.v == 1) { "Unsupported invite version: ${payload.v}" }
 
+        val isGroup = payload.t == "G"
+        if (isGroup && payload.exp > 0L && System.currentTimeMillis() >= payload.exp) {
+            throw IllegalArgumentException("This group invite has expired.")
+        }
+
         val roomKeyBytes = b64UrlDec.decode(payload.k)
         require(roomKeyBytes.size == 32) { "Invalid room key length" }
         val creatorPubBytes = b64UrlDec.decode(payload.p)
         val topic = deriveOpaqueTopic(payload.r, payload.k)
         val chatId = "invite_${topic.removePrefix("vc_").take(16)}"
 
-        // If already joined this exact link, return existing room + re-broadcast JOIN_ACCEPT
         val existing = roomsByChatId[chatId]
         val room = if (existing != null) {
             existing
         } else {
             val localEc = keyExchangeManager.generateEcKeyPair()
-            val ecdhSecret = keyExchangeManager.computeEcdhSharedSecret(
-                localPrivateKeyBytes = localEc.privateKeyBytes,
-                remotePublicKeyBytes = creatorPubBytes
-            )
-            val rootKey = HkdfSha256.deriveKey(salt = roomKeyBytes, ikm = ecdhSecret, info = ROOT_INFO, outputLength = 32)
-            HkdfSha256.zeroize(ecdhSecret)
-
+            val rootKey = if (isGroup) {
+                HkdfSha256.deriveKey(
+                    salt = payload.r.toByteArray(Charsets.UTF_8),
+                    ikm = roomKeyBytes,
+                    info = ROOT_INFO,
+                    outputLength = 32
+                )
+            } else {
+                val ecdhSecret = keyExchangeManager.computeEcdhSharedSecret(
+                    localPrivateKeyBytes = localEc.privateKeyBytes,
+                    remotePublicKeyBytes = creatorPubBytes
+                )
+                HkdfSha256.deriveKey(salt = roomKeyBytes, ikm = ecdhSecret, info = ROOT_INFO, outputLength = 32)
+                    .also { HkdfSha256.zeroize(ecdhSecret) }
+            }
+            val cleanName = joinerDisplayName.trim().ifEmpty { "Anon" }
+            val senderId = "dev_${UUID.randomUUID().toString().take(8)}"
             val created = InviteRoomRecord(
                 chatId = chatId,
                 roomId = payload.r,
                 topic = topic,
                 roomKeyBase64 = payload.k,
-                localSenderId = "dev_${UUID.randomUUID().toString().take(8)}",
-                localDisplayName = joinerDisplayName.trim().ifEmpty { "User 2" },
+                localSenderId = senderId,
+                localDisplayName = cleanName,
                 localEcPubBase64 = b64UrlEnc.encodeToString(localEc.publicKeyBytes),
                 localEcPrivBase64 = b64UrlEnc.encodeToString(localEc.privateKeyBytes),
-                peerDisplayName = payload.n.ifBlank { "Peer" },
+                peerDisplayName = if (isGroup) "Encrypted Group" else payload.n.ifBlank { "Peer" },
                 peerEcPubBase64 = payload.p,
                 peerUserId = "peer_$chatId",
                 isCreator = false,
                 isPeerLinked = true,
                 sharedRootKeyBase64 = b64UrlEnc.encodeToString(rootKey),
-                inviteLink = link
+                inviteLink = link,
+                roomType = if (isGroup) InviteRoomRecord.ROOM_TYPE_GROUP else InviteRoomRecord.ROOM_TYPE_PRIVATE,
+                expiresAtMs = if (isGroup) payload.exp else 0L,
+                members = if (isGroup) {
+                    listOf(RoomMember(senderId, cleanName, b64UrlEnc.encodeToString(localEc.publicKeyBytes), true))
+                } else emptyList()
             )
             HkdfSha256.zeroize(rootKey)
             roomsByChatId[created.chatId] = created
@@ -262,18 +340,100 @@ class InviteLinkManager(
             senderEcPub = room.localEcPubBase64,
             ts = System.currentTimeMillis()
         )
-        val encryptedBlob = encryptWirePacket(room, joinPacket, useHandshakeKey = true)
+        val encryptedBlob = encryptWirePacket(room, joinPacket, useHandshakeKey = !isGroup)
         room to encryptedBlob
     }
 
     /**
-     * Completes ECDH pairing on User 1's device when User 2's encrypted JOIN_ACCEPT arrives.
-     * Enforces first-join peer lock so a 3rd party stealing the link cannot hijack the room.
+     * Registers or returns a deterministic pairwise DM room between two permanent seed-based contacts.
+     * Both phones compute the exact same opaque topic and root key via ECDH(privA, pubB).
+     */
+    fun getOrCreatePermanentContactRoom(
+        localUserId: String,
+        localDisplayName: String,
+        localEcPubBase64: String,
+        localEcPrivBase64: String,
+        peerUserId: String,
+        peerDisplayName: String,
+        peerEcPubBase64: String
+    ): InviteRoomRecord = synchronized(lock) {
+        val localPriv = b64UrlDec.decode(localEcPrivBase64)
+        val peerPub = b64UrlDec.decode(peerEcPubBase64)
+        val ecdhSecret = keyExchangeManager.computeEcdhSharedSecret(localPriv, peerPub)
+        val pairSalt = listOf(localUserId, peerUserId).sorted().joinToString("|").toByteArray(Charsets.UTF_8)
+        val rootKey = HkdfSha256.deriveKey(salt = pairSalt, ikm = ecdhSecret, info = PERM_ROOT_INFO, outputLength = 32)
+        val roomIdHash = MessageDigest.getInstance("SHA-256").digest(pairSalt + ecdhSecret)
+        HkdfSha256.zeroize(localPriv, ecdhSecret)
+
+        val roomId = b64UrlEnc.encodeToString(roomIdHash.copyOf(16))
+        val topicHex = roomIdHash.copyOf(10).joinToString("") { "%02x".format(it) }
+        val topic = "vc_dm_$topicHex"
+        val chatId = "perm_$topicHex"
+        val rootKeyB64 = b64UrlEnc.encodeToString(rootKey)
+        HkdfSha256.zeroize(rootKey)
+
+        roomsByChatId[chatId]?.let { existing ->
+            val refreshed = existing.copy(
+                localDisplayName = localDisplayName,
+                peerDisplayName = peerDisplayName.ifBlank { existing.peerDisplayName }
+            )
+            roomsByChatId[chatId] = refreshed
+            roomsByTopic[topic] = refreshed
+            persistToDisk()
+            return@synchronized refreshed
+        }
+
+        val created = InviteRoomRecord(
+            chatId = chatId,
+            roomId = roomId,
+            topic = topic,
+            roomKeyBase64 = rootKeyB64,
+            localSenderId = localUserId,
+            localDisplayName = localDisplayName,
+            localEcPubBase64 = localEcPubBase64,
+            localEcPrivBase64 = localEcPrivBase64,
+            peerDisplayName = peerDisplayName,
+            peerEcPubBase64 = peerEcPubBase64,
+            peerUserId = peerUserId,
+            isCreator = localUserId < peerUserId,
+            isPeerLinked = true,
+            sharedRootKeyBase64 = rootKeyB64,
+            inviteLink = "",
+            roomType = InviteRoomRecord.ROOM_TYPE_PERMANENT
+        )
+        roomsByChatId[chatId] = created
+        roomsByTopic[topic] = created
+        persistToDisk()
+        created
+    }
+
+    /**
+     * Completes pairing on creator's side when a JOIN_ACCEPT arrives.
+     * - PRIVATE: enforces first-join peer lock (2 people max).
+     * - GROUP: adds member up to MAX_GROUP_MEMBERS (12); returns null with groupFull handled by caller.
      */
     fun acceptPeerJoin(room: InviteRoomRecord, packet: InviteWireInnerPacket): InviteRoomRecord? = synchronized(lock) {
         val current = roomsByChatId[room.chatId] ?: return@synchronized null
+        if (current.isGroup) {
+            if (current.isTerminated || current.isExpired) return@synchronized null
+            val existingMember = current.members.find { it.senderId == packet.senderId }
+            if (existingMember != null) return@synchronized current
+            if (current.members.size >= InviteRoomRecord.MAX_GROUP_MEMBERS) return@synchronized null
+            val updated = current.copy(
+                members = current.members + RoomMember(
+                    senderId = packet.senderId,
+                    displayName = packet.senderName.ifBlank { "Member" },
+                    ecPubBase64 = packet.senderEcPub,
+                    canSendMessages = true
+                )
+            )
+            roomsByChatId[updated.chatId] = updated
+            roomsByTopic[updated.topic] = updated
+            persistToDisk()
+            return@synchronized updated
+        }
+
         if (current.isPeerLinked && current.peerEcPubBase64 != packet.senderEcPub) {
-            // Reject any 3rd-party attempt to join an already-paired room
             return@synchronized null
         }
         if (current.isPeerLinked && current.peerEcPubBase64 == packet.senderEcPub) {
@@ -300,6 +460,54 @@ class InviteLinkManager(
         updated
     }
 
+    fun setMemberCanSend(chatId: String, targetSenderId: String, canSend: Boolean): InviteRoomRecord? = synchronized(lock) {
+        val current = roomsByChatId[chatId] ?: return@synchronized null
+        val updated = if (targetSenderId == current.localSenderId) {
+            current.copy(canSendMessages = canSend)
+        } else {
+            current.copy(
+                members = current.members.map { m ->
+                    if (m.senderId == targetSenderId) m.copy(canSendMessages = canSend) else m
+                }
+            )
+        }
+        roomsByChatId[chatId] = updated
+        roomsByTopic[updated.topic] = updated
+        persistToDisk()
+        updated
+    }
+
+    fun removeGroupMember(chatId: String, targetSenderId: String): InviteRoomRecord? = synchronized(lock) {
+        val current = roomsByChatId[chatId] ?: return@synchronized null
+        val updated = if (targetSenderId == current.localSenderId) {
+            current.copy(isRemoved = true, canSendMessages = false)
+        } else {
+            current.copy(members = current.members.filterNot { it.senderId == targetSenderId })
+        }
+        roomsByChatId[chatId] = updated
+        roomsByTopic[updated.topic] = updated
+        persistToDisk()
+        updated
+    }
+
+    fun markRoomTerminated(chatId: String): InviteRoomRecord? = synchronized(lock) {
+        val current = roomsByChatId[chatId] ?: return@synchronized null
+        val updated = current.copy(isTerminated = true, canSendMessages = false)
+        roomsByChatId[chatId] = updated
+        roomsByTopic[updated.topic] = updated
+        persistToDisk()
+        updated
+    }
+
+    fun setMessageExpiryDuration(chatId: String, durationMs: Long): InviteRoomRecord? = synchronized(lock) {
+        val current = roomsByChatId[chatId] ?: return@synchronized null
+        val updated = current.copy(messageExpiryMs = durationMs.coerceAtLeast(0L))
+        roomsByChatId[chatId] = updated
+        roomsByTopic[updated.topic] = updated
+        persistToDisk()
+        updated
+    }
+
     fun nextSequence(chatId: String): Pair<InviteRoomRecord, Int>? = synchronized(lock) {
         val current = roomsByChatId[chatId] ?: return@synchronized null
         val seq = current.sendCounter
@@ -309,6 +517,85 @@ class InviteLinkManager(
         persistToDisk()
         updated to seq
     }
+
+    /**
+     * Encrypts a CONTACT_HELLO packet addressed to a peer's public permanent inbox topic
+     * using ECDH(senderPriv, recipientPub) + HKDF so ONLY the recipient can decrypt it.
+     */
+    fun encryptForInbox(
+        senderEcPrivBase64: String,
+        recipientEcPubBase64: String,
+        recipientUserId: String,
+        packet: InviteWireInnerPacket
+    ): String {
+        val priv = b64UrlDec.decode(senderEcPrivBase64)
+        val pub = b64UrlDec.decode(recipientEcPubBase64)
+        val ecdh = keyExchangeManager.computeEcdhSharedSecret(priv, pub)
+        val key = HkdfSha256.deriveKey(
+            salt = recipientUserId.toByteArray(Charsets.UTF_8),
+            ikm = ecdh,
+            info = "VaultChat_InboxHello_v1".toByteArray(Charsets.UTF_8),
+            outputLength = 32
+        )
+        HkdfSha256.zeroize(priv, ecdh)
+        val aad = "INBOX|${packet.msgId}|${packet.senderId}".toByteArray(Charsets.UTF_8)
+        val plaintext = json.encodeToString(packet).toByteArray(Charsets.UTF_8)
+        val encrypted = try {
+            aesGcmCipher.encrypt(plaintext, key, aad)
+        } finally {
+            HkdfSha256.zeroize(key, plaintext)
+        }
+        val senderPubBytes = b64UrlDec.decode(packet.senderEcPub)
+        val msgIdBytes = packet.msgId.toByteArray(Charsets.UTF_8)
+        val senderIdBytes = packet.senderId.toByteArray(Charsets.UTF_8)
+        val buf = ByteBuffer.allocate(
+            1 + 2 + senderPubBytes.size + 1 + msgIdBytes.size + 1 + senderIdBytes.size +
+                1 + encrypted.iv.size + encrypted.ciphertext.size
+        )
+        buf.put(0x03.toByte()) // Inbox envelope marker
+        buf.putShort(senderPubBytes.size.toShort()).put(senderPubBytes)
+        buf.put(msgIdBytes.size.toByte()).put(msgIdBytes)
+        buf.put(senderIdBytes.size.toByte()).put(senderIdBytes)
+        buf.put(encrypted.iv.size.toByte()).put(encrypted.iv)
+        buf.put(encrypted.ciphertext)
+        return b64UrlEnc.encodeToString(buf.array())
+    }
+
+    fun decryptFromInbox(
+        recipientUserId: String,
+        recipientEcPrivBase64: String,
+        opaqueBase64: String
+    ): InviteWireInnerPacket? = runCatching {
+        val raw = b64UrlDec.decode(opaqueBase64.trim())
+        val buf = ByteBuffer.wrap(raw)
+        if (buf.get() != 0x03.toByte()) return null
+        val spLen = buf.short.toInt() and 0xFFFF
+        val senderPubBytes = ByteArray(spLen).also { buf.get(it) }
+        val msgId = readLenPrefixedString(buf)
+        val senderId = readLenPrefixedString(buf)
+        val ivLen = buf.get().toInt() and 0xFF
+        val iv = ByteArray(ivLen).also { buf.get(it) }
+        val ct = ByteArray(buf.remaining()).also { buf.get(it) }
+
+        val priv = b64UrlDec.decode(recipientEcPrivBase64)
+        val ecdh = keyExchangeManager.computeEcdhSharedSecret(priv, senderPubBytes)
+        val key = HkdfSha256.deriveKey(
+            salt = recipientUserId.toByteArray(Charsets.UTF_8),
+            ikm = ecdh,
+            info = "VaultChat_InboxHello_v1".toByteArray(Charsets.UTF_8),
+            outputLength = 32
+        )
+        HkdfSha256.zeroize(priv, ecdh)
+        val aad = "INBOX|$msgId|$senderId".toByteArray(Charsets.UTF_8)
+        val plaintext = try {
+            aesGcmCipher.decrypt(EncryptedPayload(ct, iv, aad), key)
+        } finally {
+            HkdfSha256.zeroize(key)
+        }
+        val decoded = json.decodeFromString<InviteWireInnerPacket>(plaintext.toString(Charsets.UTF_8))
+        plaintext.fill(0)
+        decoded
+    }.getOrNull()
 
     fun encryptWirePacket(
         room: InviteRoomRecord,
@@ -328,7 +615,6 @@ class InviteLinkManager(
         } finally {
             HkdfSha256.zeroize(key, plaintext)
         }
-        // Envelope wire format: prefix byte (0x01=handshake, 0x02=ecdh_pfs) | ivLen(1) | iv | ciphertext
         val modeByte = if (useHandshakeKey || room.sharedRootKeyBase64 == null) 0x01.toByte() else 0x02.toByte()
         val msgIdBytes = packet.msgId.toByteArray(Charsets.UTF_8)
         val senderIdBytes = packet.senderId.toByteArray(Charsets.UTF_8)
@@ -347,10 +633,6 @@ class InviteLinkManager(
         return b64UrlEnc.encodeToString(buffer.array())
     }
 
-    /**
-     * Decrypts an opaque base64url relay packet strictly using this room's keys + AAD.
-     * Returns null if authentication fails (tampered/wrong key/unpaired interceptor).
-     */
     fun decryptWirePacket(room: InviteRoomRecord, opaqueBase64: String): InviteWireInnerPacket? {
         return runCatching {
             val raw = b64UrlDec.decode(opaqueBase64.trim())
@@ -416,10 +698,6 @@ class InviteLinkManager(
         }
     }
 
-    /**
-     * Derives a dedicated 256-bit AES-GCM key strictly for encrypting/decrypting chunks
-     * of a single direct P2P WebRTC file transfer (on top of WebRTC DTLS).
-     */
     fun deriveP2pFileKey(room: InviteRoomRecord, transferId: String): ByteArray {
         val secretBase64 = room.sharedRootKeyBase64 ?: room.roomKeyBase64
         val secret = b64UrlDec.decode(secretBase64)

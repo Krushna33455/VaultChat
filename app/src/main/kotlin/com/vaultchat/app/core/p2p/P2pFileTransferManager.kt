@@ -1,6 +1,7 @@
 package com.vaultchat.app.core.p2p
 
 import android.content.Context
+import android.util.Log
 import com.vaultchat.app.core.crypto.AesGcmCipher
 import com.vaultchat.app.core.crypto.EncryptedPayload
 import com.vaultchat.app.core.crypto.HkdfSha256
@@ -8,12 +9,16 @@ import com.vaultchat.app.core.invite.InviteLinkManager
 import com.vaultchat.app.core.invite.InviteRoomRecord
 import com.vaultchat.app.core.invite.InviteWireInnerPacket
 import com.vaultchat.app.core.media.EncryptedMediaStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -62,6 +67,8 @@ data class IncomingFileSpec(
 
 interface P2pTransferCallbacks {
     suspend fun sendSignalPacket(room: InviteRoomRecord, packet: InviteWireInnerPacket)
+    suspend fun onChannelOpened(chatId: String) {}
+    suspend fun onDirectPacketReceived(room: InviteRoomRecord, packet: InviteWireInnerPacket) {}
     suspend fun onProgress(chatId: String, transferId: String, bytesTransferred: Long, lastVerifiedChunk: Int, isSending: Boolean)
     suspend fun onIncomingFileVerified(
         chatId: String,
@@ -106,19 +113,24 @@ class P2pFileTransferManager(
     private val factoryLock = Any()
 
     private val sessions = ConcurrentHashMap<String, ChatRtcSession>()
+    private val openWaiters = ConcurrentHashMap<String, MutableList<CompletableDeferred<Boolean>>>()
     private val incomingSpecs = ConcurrentHashMap<String, IncomingFileSpec>()
     private val pendingOutgoing = ConcurrentHashMap<String, OutgoingFileSpec>()
     private val activeSendJobs = ConcurrentHashMap<String, Job>()
     private val signalChunks = ConcurrentHashMap<String, ConcurrentHashMap<Int, String>>()
+    private val packetJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private companion object {
+        const val TAG = "VaultChatP2P"
         const val DATA_CHANNEL_LABEL = "vc-p2p-files"
         const val FRAME_FILE_CHUNK: Byte = 0x01
         const val FRAME_CHUNK_ACK: Byte = 0x02
         const val FRAME_TRANSFER_ERROR: Byte = 0x03
+        const val FRAME_CHAT_PACKET: Byte = 0x04
         const val MAX_BUFFERED_AMOUNT = 512L * 1024L
         const val MAX_SIGNAL_CHUNK_CHARS = 1_800
-        const val IDLE_CLOSE_MS = 90_000L
+        const val IDLE_CLOSE_MS = 10L * 60_000L
+        const val CONNECT_TIMEOUT_MS = 12_000L
         const val ACK_INTERVAL_CHUNKS = 8
 
         val DEFAULT_STUN_SERVERS = listOf(
@@ -130,14 +142,17 @@ class P2pFileTransferManager(
 
     private class ChatRtcSession(
         val chatId: String,
-        var peerConnection: PeerConnection? = null,
-        var dataChannel: DataChannel? = null,
-        var localOfferNonce: String = "",
-        var isChannelOpen: Boolean = false,
-        var isConnecting: Boolean = false,
+        @Volatile var peerConnection: PeerConnection? = null,
+        @Volatile var dataChannel: DataChannel? = null,
+        @Volatile var localOfferNonce: String = "",
+        @Volatile var isChannelOpen: Boolean = false,
+        @Volatile var isConnecting: Boolean = false,
+        @Volatile var connectingSinceMs: Long = 0L,
         var idleJob: Job? = null,
         val pendingIceCandidates: MutableList<IceCandidate> = mutableListOf(),
-        var remoteDescriptionSet: Boolean = false
+        val gatheredLocalIce: MutableList<String> = mutableListOf(),
+        var iceFlushJob: Job? = null,
+        @Volatile var remoteDescriptionSet: Boolean = false
     )
 
     private fun ensureFactory(): PeerConnectionFactory {
@@ -172,6 +187,75 @@ class P2pFileTransferManager(
 
     fun getStagedChunkCount(transferId: String): Int = countStagedChunks(transferId)
 
+    fun isChannelOpen(chatId: String): Boolean {
+        val session = sessions[chatId] ?: return false
+        return session.isChannelOpen && session.dataChannel?.state() == DataChannel.State.OPEN
+    }
+
+    /**
+     * Suspends until the direct WebRTC DataChannel for [room] is OPEN, or [timeoutMs] expires.
+     * Never sends message content to any server — only SDP/ICE signaling.
+     */
+    suspend fun awaitChannelOpen(room: InviteRoomRecord, timeoutMs: Long = 12_000L): Boolean {
+        if (isChannelOpen(room.chatId)) return true
+        val waiter = CompletableDeferred<Boolean>()
+        val list = openWaiters.getOrPut(room.chatId) { mutableListOf() }
+        synchronized(list) { list.add(waiter) }
+        ensureConnectionAsOfferer(room)
+        if (isChannelOpen(room.chatId)) {
+            completeOpenWaiters(room.chatId, true)
+            return true
+        }
+        return withTimeoutOrNull(timeoutMs) { waiter.await() } ?: false
+    }
+
+    private fun completeOpenWaiters(chatId: String, opened: Boolean) {
+        val waiters = openWaiters.remove(chatId) ?: return
+        synchronized(waiters) {
+            waiters.forEach { it.complete(opened) }
+            waiters.clear()
+        }
+    }
+
+    /**
+     * Sends any chat packet (TEXT, RECEIPT, FILE_OFFER, DELETE_FOR_EVERYONE, etc.)
+     * strictly phone-to-phone as AES-256-GCM encrypted binary bytes over WebRTC DataChannel
+     * (double-encrypted on top of DTLS). Zero message bytes ever touch ntfy.sh.
+     */
+    fun sendDirectPacket(room: InviteRoomRecord, packet: InviteWireInnerPacket): Boolean {
+        val session = sessions[room.chatId] ?: return false
+        val dc = session.dataChannel ?: return false
+        if (!session.isChannelOpen || dc.state() != DataChannel.State.OPEN) return false
+        val secretBase64 = room.sharedRootKeyBase64 ?: room.roomKeyBase64
+        val secret = b64UrlDec.decode(secretBase64)
+        val key = try {
+            HkdfSha256.deriveKey(
+                salt = room.roomId.toByteArray(Charsets.UTF_8),
+                ikm = secret,
+                info = "VaultChat_P2pMsg_v1|${room.roomId}".toByteArray(Charsets.UTF_8),
+                outputLength = 32
+            )
+        } finally {
+            HkdfSha256.zeroize(secret)
+        }
+        return try {
+            val plainBytes = packetJson.encodeToString(packet).toByteArray(Charsets.UTF_8)
+            val aad = "P2PMSG|${room.roomId}".toByteArray(Charsets.UTF_8)
+            val encrypted = aesGcmCipher.encrypt(plainBytes, key, aad)
+            plainBytes.fill(0)
+            val buf = ByteBuffer.allocate(1 + 1 + encrypted.iv.size + 4 + encrypted.ciphertext.size)
+            buf.put(FRAME_CHAT_PACKET)
+            buf.put(encrypted.iv.size.toByte()).put(encrypted.iv)
+            buf.putInt(encrypted.ciphertext.size).put(encrypted.ciphertext)
+            touchIdleTimer(session)
+            dc.send(DataChannel.Buffer(ByteBuffer.wrap(buf.array()), true))
+        } catch (_: Throwable) {
+            false
+        } finally {
+            HkdfSha256.zeroize(key)
+        }
+    }
+
     /**
      * Called by receiver after sending FILE_REQUEST: opens a WebRTC DataChannel (or reuses
      * an already-open one for this chat).
@@ -179,9 +263,17 @@ class P2pFileTransferManager(
     fun ensureConnectionAsOfferer(room: InviteRoomRecord) {
         scope.launch {
             val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId) }
-            if (session.isChannelOpen || session.isConnecting) {
+            if (session.isChannelOpen && session.dataChannel?.state() == DataChannel.State.OPEN) {
                 touchIdleTimer(session)
                 return@launch
+            }
+            val now = System.currentTimeMillis()
+            if (session.isConnecting && (now - session.connectingSinceMs) < CONNECT_TIMEOUT_MS) {
+                Log.i(TAG, "Connect already in progress chat=${room.chatId} (${now - session.connectingSinceMs}ms)")
+                return@launch
+            }
+            if (session.isConnecting) {
+                Log.w(TAG, "Previous connect timed out after ${now - session.connectingSinceMs}ms; retrying chat=${room.chatId}")
             }
             createPeerConnectionAndOffer(room, session)
         }
@@ -259,15 +351,30 @@ class P2pFileTransferManager(
         }
     }
 
+    private fun resetSessionConnection(session: ChatRtcSession) {
+        session.iceFlushJob?.cancel()
+        session.iceFlushJob = null
+        synchronized(session.gatheredLocalIce) { session.gatheredLocalIce.clear() }
+        synchronized(session.pendingIceCandidates) { session.pendingIceCandidates.clear() }
+        session.remoteDescriptionSet = false
+        session.isChannelOpen = false
+        val oldDc = session.dataChannel
+        session.dataChannel = null
+        val oldPc = session.peerConnection
+        session.peerConnection = null
+        runCatching { oldDc?.close() }
+        runCatching { oldPc?.close() }
+    }
+
     private fun createPeerConnectionAndOffer(room: InviteRoomRecord, session: ChatRtcSession) {
         runCatching {
+            resetSessionConnection(session)
             session.isConnecting = true
-            session.remoteDescriptionSet = false
-            session.pendingIceCandidates.clear()
-            session.peerConnection?.close()
+            session.connectingSinceMs = System.currentTimeMillis()
 
             val pc = buildPeerConnection(room, session) ?: run {
                 session.isConnecting = false
+                completeOpenWaiters(room.chatId, false)
                 return
             }
             session.peerConnection = pc
@@ -276,50 +383,83 @@ class P2pFileTransferManager(
                 ordered = true
             }
             val dc = pc.createDataChannel(DATA_CHANNEL_LABEL, dcInit)
-            attachDataChannel(room, session, dc)
+            attachDataChannel(room, session, pc, dc)
 
-            val offerNonce = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+            val offerNonce = "${room.localSenderId.take(8)}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
             session.localOfferNonce = offerNonce
+            Log.i(TAG, "Creating RTC_OFFER chat=${room.chatId} nonce=$offerNonce")
 
             pc.createOffer(object : SdpObserver {
                 override fun onCreateSuccess(desc: SessionDescription?) {
-                    desc ?: return
-                    pc.setLocalDescription(simpleSdpObserver(), desc)
-                    scope.launch {
-                        sendChunkedSignal(room, "RTC_OFFER", desc.description, offerNonce)
-                    }
+                    if (session.peerConnection !== pc || desc == null) return
+                    pc.setLocalDescription(object : SdpObserver {
+                        override fun onCreateSuccess(p0: SessionDescription?) {}
+                        override fun onSetSuccess() {
+                            if (session.peerConnection !== pc) return
+                            Log.i(TAG, "Sending RTC_OFFER chat=${room.chatId}")
+                            scope.launch {
+                                sendChunkedSignal(room, "RTC_OFFER", desc.description, offerNonce)
+                            }
+                        }
+                        override fun onCreateFailure(error: String?) {}
+                        override fun onSetFailure(error: String?) {
+                            Log.w(TAG, "setLocalDescription(OFFER) failed: $error")
+                            if (session.peerConnection === pc) {
+                                session.isConnecting = false
+                                completeOpenWaiters(room.chatId, false)
+                            }
+                        }
+                    }, desc)
                 }
                 override fun onSetSuccess() {}
                 override fun onCreateFailure(error: String?) {
-                    session.isConnecting = false
+                    Log.w(TAG, "createOffer failed: $error")
+                    if (session.peerConnection === pc) {
+                        session.isConnecting = false
+                        completeOpenWaiters(room.chatId, false)
+                    }
                 }
                 override fun onSetFailure(error: String?) {
-                    session.isConnecting = false
+                    if (session.peerConnection === pc) {
+                        session.isConnecting = false
+                        completeOpenWaiters(room.chatId, false)
+                    }
                 }
             }, MediaConstraints())
             touchIdleTimer(session)
-        }.onFailure {
+        }.onFailure { ex ->
+            Log.w(TAG, "createPeerConnectionAndOffer exception: ${ex.message}")
             session.isConnecting = false
+            completeOpenWaiters(room.chatId, false)
         }
     }
 
     private fun handleRemoteOffer(room: InviteRoomRecord, sdp: String, nonce: String) {
         val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId) }
-        if (session.isChannelOpen) return
-
-        // Deterministic glare resolution if both phones offered at the exact same moment
-        if (session.isConnecting && session.localOfferNonce.isNotEmpty() && nonce > session.localOfferNonce) {
+        if (session.isChannelOpen && session.dataChannel?.state() == DataChannel.State.OPEN) {
+            Log.i(TAG, "Ignoring RTC_OFFER — channel already OPEN chat=${room.chatId}")
             return
         }
 
+        // Deterministic glare tie-breaker based on userId (immune to phone clock skew)
+        val now = System.currentTimeMillis()
+        val activeAttempt = session.isConnecting && (now - session.connectingSinceMs) < CONNECT_TIMEOUT_MS
+        val amImpolite = room.localSenderId < room.peerUserId
+        if (activeAttempt && session.localOfferNonce.isNotEmpty() && amImpolite) {
+            Log.i(TAG, "Glare: ignoring remote RTC_OFFER (impolite peer) chat=${room.chatId}")
+            return
+        }
+
+        Log.i(TAG, "Accepting RTC_OFFER chat=${room.chatId} nonce=$nonce")
         runCatching {
+            resetSessionConnection(session)
             session.isConnecting = true
-            session.remoteDescriptionSet = false
-            session.pendingIceCandidates.clear()
-            session.peerConnection?.close()
+            session.connectingSinceMs = now
+            session.localOfferNonce = ""
 
             val pc = buildPeerConnection(room, session) ?: run {
                 session.isConnecting = false
+                completeOpenWaiters(room.chatId, false)
                 return
             }
             session.peerConnection = pc
@@ -328,71 +468,143 @@ class P2pFileTransferManager(
             pc.setRemoteDescription(object : SdpObserver {
                 override fun onCreateSuccess(p0: SessionDescription?) {}
                 override fun onSetSuccess() {
+                    if (session.peerConnection !== pc) return
                     session.remoteDescriptionSet = true
-                    flushPendingIce(session)
+                    flushPendingIce(session, pc)
                     pc.createAnswer(object : SdpObserver {
                         override fun onCreateSuccess(answer: SessionDescription?) {
-                            answer ?: return
-                            pc.setLocalDescription(simpleSdpObserver(), answer)
-                            scope.launch {
-                                sendChunkedSignal(room, "RTC_ANSWER", answer.description, nonce)
-                            }
+                            if (session.peerConnection !== pc || answer == null) return
+                            pc.setLocalDescription(object : SdpObserver {
+                                override fun onCreateSuccess(p0: SessionDescription?) {}
+                                override fun onSetSuccess() {
+                                    if (session.peerConnection !== pc) return
+                                    Log.i(TAG, "Sending RTC_ANSWER chat=${room.chatId}")
+                                    scope.launch {
+                                        sendChunkedSignal(room, "RTC_ANSWER", answer.description, nonce)
+                                    }
+                                }
+                                override fun onCreateFailure(error: String?) {}
+                                override fun onSetFailure(error: String?) {
+                                    Log.w(TAG, "setLocalDescription(ANSWER) failed: $error")
+                                    if (session.peerConnection === pc) {
+                                        session.isConnecting = false
+                                        completeOpenWaiters(room.chatId, false)
+                                    }
+                                }
+                            }, answer)
                         }
                         override fun onSetSuccess() {}
                         override fun onCreateFailure(error: String?) {
-                            session.isConnecting = false
+                            Log.w(TAG, "createAnswer failed: $error")
+                            if (session.peerConnection === pc) {
+                                session.isConnecting = false
+                                completeOpenWaiters(room.chatId, false)
+                            }
                         }
                         override fun onSetFailure(error: String?) {
-                            session.isConnecting = false
+                            if (session.peerConnection === pc) {
+                                session.isConnecting = false
+                                completeOpenWaiters(room.chatId, false)
+                            }
                         }
                     }, MediaConstraints())
                 }
-                override fun onCreateFailure(p0: String?) { session.isConnecting = false }
-                override fun onSetFailure(p0: String?) { session.isConnecting = false }
+                override fun onCreateFailure(p0: String?) {
+                    if (session.peerConnection === pc) session.isConnecting = false
+                }
+                override fun onSetFailure(p0: String?) {
+                    Log.w(TAG, "setRemoteDescription(OFFER) failed: $p0")
+                    if (session.peerConnection === pc) {
+                        session.isConnecting = false
+                        completeOpenWaiters(room.chatId, false)
+                    }
+                }
             }, remoteDesc)
             touchIdleTimer(session)
-        }.onFailure {
+        }.onFailure { ex ->
+            Log.w(TAG, "handleRemoteOffer exception: ${ex.message}")
             session.isConnecting = false
+            completeOpenWaiters(room.chatId, false)
         }
     }
 
     private fun handleRemoteAnswer(room: InviteRoomRecord, sdp: String) {
         val session = sessions[room.chatId] ?: return
         val pc = session.peerConnection ?: return
+        if (pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+            Log.i(TAG, "Ignoring RTC_ANSWER in state=${pc.signalingState()} chat=${room.chatId}")
+            return
+        }
+        Log.i(TAG, "Applying RTC_ANSWER chat=${room.chatId}")
         val remoteDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
         pc.setRemoteDescription(object : SdpObserver {
             override fun onCreateSuccess(p0: SessionDescription?) {}
             override fun onSetSuccess() {
+                if (session.peerConnection !== pc) return
                 session.remoteDescriptionSet = true
-                flushPendingIce(session)
+                flushPendingIce(session, pc)
+                Log.i(TAG, "RTC_ANSWER applied chat=${room.chatId}")
             }
             override fun onCreateFailure(p0: String?) {}
-            override fun onSetFailure(p0: String?) {}
+            override fun onSetFailure(p0: String?) {
+                Log.w(TAG, "setRemoteDescription(ANSWER) failed: $p0")
+            }
         }, remoteDesc)
     }
 
     private fun handleRemoteIce(room: InviteRoomRecord, raw: String) {
-        val parts = raw.split("|", limit = 3)
-        if (parts.size < 3) return
-        val sdpMid = parts[0]
-        val sdpMLineIndex = parts[1].toIntOrNull() ?: return
-        val candidateStr = parts[2]
-        val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateStr)
-
         val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId) }
         val pc = session.peerConnection
-        if (pc != null && session.remoteDescriptionSet) {
-            pc.addIceCandidate(candidate)
-        } else {
-            session.pendingIceCandidates.add(candidate)
+        var count = 0
+        raw.lineSequence().filter { it.isNotBlank() }.forEach { line ->
+            val parts = line.split("|", limit = 3)
+            if (parts.size < 3) return@forEach
+            val sdpMid = parts[0]
+            val sdpMLineIndex = parts[1].toIntOrNull() ?: return@forEach
+            val candidate = IceCandidate(sdpMid, sdpMLineIndex, parts[2])
+            count++
+            synchronized(session.pendingIceCandidates) {
+                if (pc != null && session.remoteDescriptionSet) {
+                    pc.addIceCandidate(candidate)
+                } else {
+                    session.pendingIceCandidates.add(candidate)
+                }
+            }
+        }
+        Log.i(TAG, "Received $count remote ICE candidate(s) chat=${room.chatId} remoteDescSet=${session.remoteDescriptionSet}")
+    }
+
+    private fun flushLocalIceBatch(room: InviteRoomRecord, session: ChatRtcSession, pcRef: PeerConnection) {
+        if (session.peerConnection !== pcRef) return
+        val batch = synchronized(session.gatheredLocalIce) {
+            if (session.gatheredLocalIce.isEmpty()) return
+            val copy = session.gatheredLocalIce.joinToString("\n")
+            session.gatheredLocalIce.clear()
+            copy
+        }
+        session.iceFlushJob?.cancel()
+        session.iceFlushJob = null
+        Log.i(TAG, "Sending local ICE batch chat=${room.chatId} bytes=${batch.length}")
+        scope.launch {
+            sendChunkedSignal(
+                room = room,
+                kind = "RTC_ICE",
+                rawText = batch,
+                nonce = "ice_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+            )
         }
     }
 
-    private fun flushPendingIce(session: ChatRtcSession) {
-        val pc = session.peerConnection ?: return
-        val copy = session.pendingIceCandidates.toList()
-        session.pendingIceCandidates.clear()
+    private fun flushPendingIce(session: ChatRtcSession, pc: PeerConnection) {
+        val copy = synchronized(session.pendingIceCandidates) {
+            val c = session.pendingIceCandidates.toList()
+            session.pendingIceCandidates.clear()
+            c
+        }
         copy.forEach { pc.addIceCandidate(it) }
+        if (copy.isNotEmpty()) {
+            Log.i(TAG, "Flushed ${copy.size} buffered ICE candidate(s) chat=${session.chatId}")
+        }
     }
 
     private fun buildPeerConnection(room: InviteRoomRecord, session: ChatRtcSession): PeerConnection? {
@@ -404,56 +616,90 @@ class P2pFileTransferManager(
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
 
-        return f.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
-            override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+        var createdPc: PeerConnection? = null
+        createdPc = f.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+            override fun onSignalingChange(state: PeerConnection.SignalingState?) {
+                val pcRef = createdPc ?: return
+                if (session.peerConnection !== pcRef) return
+                Log.i(TAG, "Signaling state=$state chat=${room.chatId}")
+            }
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                val pcRef = createdPc ?: return
+                if (session.peerConnection !== pcRef) return
+                Log.i(TAG, "ICE state=$state chat=${room.chatId}")
                 when (state) {
                     PeerConnection.IceConnectionState.FAILED,
                     PeerConnection.IceConnectionState.CLOSED -> {
                         session.isChannelOpen = false
                         session.isConnecting = false
+                        completeOpenWaiters(room.chatId, false)
                     }
                     else -> {}
                 }
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                val pcRef = createdPc ?: return
+                if (session.peerConnection !== pcRef) return
+                if (state == PeerConnection.IceGatheringState.COMPLETE) {
+                    flushLocalIceBatch(room, session, pcRef)
+                }
+            }
             override fun onIceCandidate(candidate: IceCandidate?) {
-                candidate ?: return
+                val pcRef = createdPc ?: return
+                if (session.peerConnection !== pcRef || candidate == null) return
                 val compact = "${candidate.sdpMid.orEmpty()}|${candidate.sdpMLineIndex}|${candidate.sdp}"
-                scope.launch {
-                    val pkt = InviteWireInnerPacket(
-                        kind = "RTC_ICE",
-                        msgId = "ice_${UUID.randomUUID().toString().replace("-", "").take(10)}",
-                        senderId = room.localSenderId,
-                        sdpOrIce = compressSignal(compact),
-                        ts = System.currentTimeMillis()
-                    )
-                    callbacks.sendSignalPacket(room, pkt)
+                synchronized(session.gatheredLocalIce) {
+                    if (session.gatheredLocalIce.size < 16) {
+                        session.gatheredLocalIce.add(compact)
+                    }
+                }
+                // Batch ICE candidates into a single relay message (~15x fewer HTTP POSTs)
+                if (session.iceFlushJob?.isActive != true) {
+                    session.iceFlushJob = scope.launch {
+                        delay(550L)
+                        flushLocalIceBatch(room, session, pcRef)
+                    }
                 }
             }
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
             override fun onAddStream(stream: MediaStream?) {}
             override fun onRemoveStream(stream: MediaStream?) {}
             override fun onDataChannel(dc: DataChannel?) {
-                dc ?: return
-                attachDataChannel(room, session, dc)
+                val pcRef = createdPc ?: return
+                if (session.peerConnection !== pcRef || dc == null) return
+                Log.i(TAG, "Incoming DataChannel label=${dc.label()} chat=${room.chatId}")
+                attachDataChannel(room, session, pcRef, dc)
             }
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
         })
+        return createdPc
     }
 
-    private fun attachDataChannel(room: InviteRoomRecord, session: ChatRtcSession, dc: DataChannel) {
+    private fun attachDataChannel(
+        room: InviteRoomRecord,
+        session: ChatRtcSession,
+        pcRef: PeerConnection,
+        dc: DataChannel
+    ) {
         session.dataChannel = dc
         dc.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) {}
             override fun onStateChange() {
-                when (dc.state()) {
+                if (session.peerConnection !== pcRef || session.dataChannel !== dc) return
+                val state = dc.state()
+                Log.i(TAG, "DataChannel state=$state chat=${room.chatId}")
+                when (state) {
                     DataChannel.State.OPEN -> {
                         session.isChannelOpen = true
                         session.isConnecting = false
                         touchIdleTimer(session)
+                        completeOpenWaiters(room.chatId, true)
+                        // Notify repository to flush all pending encrypted messages & file offers
+                        scope.launch {
+                            runCatching { callbacks.onChannelOpened(room.chatId) }
+                        }
                         // Start any queued outgoing transfers for this chat
                         pendingOutgoing.values
                             .filter { it.chatId == room.chatId }
@@ -463,12 +709,13 @@ class P2pFileTransferManager(
                     DataChannel.State.CLOSED -> {
                         session.isChannelOpen = false
                         session.isConnecting = false
+                        completeOpenWaiters(room.chatId, false)
                     }
                     else -> {}
                 }
             }
             override fun onMessage(buffer: DataChannel.Buffer?) {
-                buffer ?: return
+                if (session.peerConnection !== pcRef || buffer == null) return
                 touchIdleTimer(session)
                 val data = ByteArray(buffer.data.remaining())
                 buffer.data.get(data)
@@ -542,9 +789,48 @@ class P2pFileTransferManager(
     }
 
     private suspend fun handleBinaryFrame(room: InviteRoomRecord, session: ChatRtcSession, data: ByteArray) {
-        if (data.size < 2) return
+        if (data.isEmpty()) return
         val buf = ByteBuffer.wrap(data)
         val type = buf.get()
+
+        if (type == FRAME_CHAT_PACKET) {
+            if (buf.remaining() < 5) return
+            val ivLen = buf.get().toInt() and 0xFF
+            if (buf.remaining() < ivLen + 4) return
+            val iv = ByteArray(ivLen).also { buf.get(it) }
+            val ctLen = buf.int
+            if (buf.remaining() < ctLen) return
+            val ciphertext = ByteArray(ctLen).also { buf.get(it) }
+            val secretBase64 = room.sharedRootKeyBase64 ?: room.roomKeyBase64
+            val secret = b64UrlDec.decode(secretBase64)
+            val key = try {
+                HkdfSha256.deriveKey(
+                    salt = room.roomId.toByteArray(Charsets.UTF_8),
+                    ikm = secret,
+                    info = "VaultChat_P2pMsg_v1|${room.roomId}".toByteArray(Charsets.UTF_8),
+                    outputLength = 32
+                )
+            } finally {
+                HkdfSha256.zeroize(secret)
+            }
+            val packet = try {
+                val aad = "P2PMSG|${room.roomId}".toByteArray(Charsets.UTF_8)
+                val plainBytes = aesGcmCipher.decrypt(EncryptedPayload(ciphertext, iv, aad), key)
+                val decoded = packetJson.decodeFromString<InviteWireInnerPacket>(plainBytes.toString(Charsets.UTF_8))
+                plainBytes.fill(0)
+                decoded
+            } catch (_: Throwable) {
+                null
+            } finally {
+                HkdfSha256.zeroize(key)
+            }
+            if (packet != null) {
+                callbacks.onDirectPacketReceived(room, packet)
+            }
+            return
+        }
+
+        if (buf.remaining() < 1) return
         val tidLen = buf.get().toInt() and 0xFF
         if (buf.remaining() < tidLen) return
         val tidBytes = ByteArray(tidLen).also { buf.get(it) }

@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.vaultchat.app.core.media.EncryptedMediaStore
 import com.vaultchat.app.domain.model.EncryptionSessionInfo
 import com.vaultchat.app.domain.model.Message
+import com.vaultchat.app.domain.model.MessageStatus
 import com.vaultchat.app.domain.repository.ChatRepository
 import com.vaultchat.app.domain.repository.EncryptionRepository
 import com.vaultchat.app.domain.repository.UserRepository
@@ -154,6 +155,7 @@ class ChatViewModel(
         isTransitionSettled.value = true
         viewModelScope.launch {
             chatRepository.ensureInitialized()
+            chatRepository.purgeExpiredMessagesAndRooms()
             markChatReadUseCase(chatId)
             chatRepository.syncPendingFiles(chatId)
         }
@@ -189,8 +191,12 @@ class ChatViewModel(
             chatRepository.sendTypingIndicator(chatId, false)
             runCatching {
                 sendMessageUseCase.sendText(chatId, text)
+            }.onSuccess { msg ->
+                if (msg.status == MessageStatus.FAILED) {
+                    snackbarMessage.value = "User offline. Tap to resend."
+                }
             }.onFailure {
-                snackbarMessage.value = "Encryption/send failed: ${it.message}"
+                snackbarMessage.value = "User offline. Unable to send."
             }
         }
     }
@@ -200,8 +206,12 @@ class ChatViewModel(
         viewModelScope.launch {
             runCatching {
                 sendMessageUseCase.sendImage(chatId, imageBytes, mimeType, caption)
+            }.onSuccess { msg ->
+                if (msg.status == MessageStatus.FAILED) {
+                    snackbarMessage.value = "User offline. Tap to resend."
+                }
             }.onFailure {
-                snackbarMessage.value = "Failed to send image: ${it.message}"
+                snackbarMessage.value = "User offline. Unable to send image."
             }
         }
     }
@@ -217,8 +227,12 @@ class ChatViewModel(
         viewModelScope.launch {
             runCatching {
                 sendMessageUseCase.sendVideo(chatId, inputStreamProvider, fileName, mimeType, durationMs, caption)
+            }.onSuccess { msg ->
+                if (msg.status == MessageStatus.FAILED) {
+                    snackbarMessage.value = "User offline. Tap to resend."
+                }
             }.onFailure {
-                snackbarMessage.value = "Failed to send video: ${it.message}"
+                snackbarMessage.value = "User offline. Unable to send video."
             }
         }
     }
@@ -233,8 +247,28 @@ class ChatViewModel(
         viewModelScope.launch {
             runCatching {
                 sendMessageUseCase.sendFile(chatId, inputStreamProvider, fileName, mimeType, caption)
+            }.onSuccess { msg ->
+                if (msg.status == MessageStatus.FAILED) {
+                    snackbarMessage.value = "User offline. Tap to resend."
+                }
             }.onFailure {
-                snackbarMessage.value = "Failed to send file: ${it.message}"
+                snackbarMessage.value = "User offline. Unable to send file."
+            }
+        }
+    }
+
+    fun onResendMessage(message: Message) {
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.resendMessage(message.id)
+            }.onSuccess { updated ->
+                if (updated == null || updated.status == MessageStatus.FAILED) {
+                    snackbarMessage.value = "User offline. Try again when online."
+                } else {
+                    snackbarMessage.value = "Message sent"
+                }
+            }.onFailure {
+                snackbarMessage.value = "User offline. Try again when online."
             }
         }
     }
@@ -345,8 +379,12 @@ class ChatViewModel(
                     durationMs = durationMs,
                     waveformSamples = waveformSamples
                 )
+            }.onSuccess { msg ->
+                if (msg.status == MessageStatus.FAILED) {
+                    snackbarMessage.value = "User offline. Tap to resend."
+                }
             }.onFailure {
-                snackbarMessage.value = "Failed to send voice note: ${it.message}"
+                snackbarMessage.value = "User offline. Unable to send voice note."
             }
         }
     }
@@ -402,6 +440,38 @@ class ChatViewModel(
     }
 
     fun getInviteLink(): String? = chatRepository.getInviteLinkForChat(chatId)
+    fun getInviteRoom() = chatRepository.getInviteRoom(chatId)
+
+    fun onToggleMemberCanSend(memberSenderId: String, canSend: Boolean) {
+        viewModelScope.launch {
+            chatRepository.setGroupMemberCanSend(chatId, memberSenderId, canSend)
+        }
+    }
+
+    fun onRemoveGroupMember(memberSenderId: String) {
+        viewModelScope.launch {
+            chatRepository.removeGroupMember(chatId, memberSenderId)
+        }
+    }
+
+    fun onTerminateRoom(onDone: () -> Unit) {
+        viewModelScope.launch {
+            chatRepository.terminateRoom(chatId)
+            onDone()
+        }
+    }
+
+    fun onSetPrivateMessageExpiry(durationMs: Long) {
+        viewModelScope.launch {
+            chatRepository.setPrivateMessageExpiry(chatId, durationMs)
+        }
+    }
+
+    fun onPurgeExpired() {
+        viewModelScope.launch {
+            chatRepository.purgeExpiredMessagesAndRooms()
+        }
+    }
 
     fun onClearChat() {
         viewModelScope.launch {
