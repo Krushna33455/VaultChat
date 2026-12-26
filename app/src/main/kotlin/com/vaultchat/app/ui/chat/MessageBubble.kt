@@ -1,16 +1,21 @@
 package com.vaultchat.app.ui.chat
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +32,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Download
@@ -39,8 +45,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,7 +58,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,6 +73,8 @@ import com.vaultchat.app.domain.model.FileTransferState
 import com.vaultchat.app.domain.model.Message
 import com.vaultchat.app.domain.model.MessageStatus
 import com.vaultchat.app.domain.model.MessageType
+import com.vaultchat.app.domain.model.ReplyCodec
+import kotlinx.coroutines.launch
 import com.vaultchat.app.ui.components.ReceiptTicks
 import com.vaultchat.app.ui.theme.VaultChatThemeTokens
 import java.text.SimpleDateFormat
@@ -83,6 +99,10 @@ fun MessageBubble(
     onResendClick: (Message) -> Unit = {},
     onBubbleClick: () -> Unit,
     onBubbleLongClick: () -> Unit = {},
+    isSelected: Boolean = false,
+    isSelectionMode: Boolean = false,
+    onSwipeReply: (Message) -> Unit = {},
+    onQuoteClick: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = VaultChatThemeTokens.colors
@@ -171,12 +191,108 @@ fun MessageBubble(
         message.type == MessageType.VIDEO ||
         message.type == MessageType.FILE
 
-    Column(
+    val dragOffset = remember(message.id) { Animatable(0f) }
+    val swipeScope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val thresholdPx = remember(density) { with(density) { 56.dp.toPx() } }
+    val maxDragPx = remember(density) { with(density) { 76.dp.toPx() } }
+    var triggeredHaptic by remember(message.id) { mutableStateOf(false) }
+
+    val progress = (kotlin.math.abs(dragOffset.value) / thresholdPx).coerceIn(0f, 1f)
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 2.dp),
-        horizontalAlignment = if (message.isOutgoing) Alignment.End else Alignment.Start
+            .background(if (isSelected) colors.accentGreen.copy(alpha = 0.18f) else Color.Transparent)
+            .then(
+                if (isSelectionMode) {
+                    Modifier.clickable(onClick = onBubbleClick)
+                } else {
+                    Modifier
+                }
+            )
+            .pointerInput(message.id, message.isOutgoing, isSelectionMode) {
+                if (isSelectionMode) return@pointerInput
+                detectHorizontalDragGestures(
+                    onDragStart = { triggeredHaptic = false },
+                    onHorizontalDrag = { change, dragAmount ->
+                        val next = if (message.isOutgoing) {
+                            // Own message: LEFT swipe only
+                            (dragOffset.value + dragAmount).coerceIn(-maxDragPx, 0f)
+                        } else {
+                            // Remote sender message: RIGHT swipe only
+                            (dragOffset.value + dragAmount).coerceIn(0f, maxDragPx)
+                        }
+                        if (kotlin.math.abs(next) > 0.5f) {
+                            change.consume()
+                        }
+                        if (!triggeredHaptic && kotlin.math.abs(next) >= thresholdPx) {
+                            triggeredHaptic = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                        swipeScope.launch { dragOffset.snapTo(next) }
+                    },
+                    onDragEnd = {
+                        val shouldReply = kotlin.math.abs(dragOffset.value) >= thresholdPx
+                        triggeredHaptic = false
+                        swipeScope.launch {
+                            dragOffset.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(
+                                    dampingRatio = 0.72f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )
+                        }
+                        if (shouldReply) onSwipeReply(message)
+                    },
+                    onDragCancel = {
+                        triggeredHaptic = false
+                        swipeScope.launch {
+                            dragOffset.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(
+                                    dampingRatio = 0.72f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )
+                        }
+                    }
+                )
+            }
     ) {
+        if (progress > 0.05f) {
+            Box(
+                modifier = Modifier
+                    .align(if (message.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart)
+                    .padding(horizontal = 16.dp)
+                    .size(32.dp)
+                    .graphicsLayer {
+                        alpha = progress
+                        scaleX = 0.6f + 0.4f * progress
+                        scaleY = 0.6f + 0.4f * progress
+                    }
+                    .clip(CircleShape)
+                    .background(colors.chipInactive.copy(alpha = 0.9f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Reply,
+                    contentDescription = "Reply",
+                    tint = colors.accentGreen,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationX = dragOffset.value }
+                .padding(horizontal = 10.dp, vertical = 2.dp),
+            horizontalAlignment = if (message.isOutgoing) Alignment.End else Alignment.Start
+        ) {
         Surface(
             shape = bubbleShape,
             color = bubbleColor,
@@ -185,7 +301,9 @@ fun MessageBubble(
                 .widthIn(max = if (message.type == MessageType.IMAGE || message.type == MessageType.VIDEO) 264.dp else 290.dp)
                 .combinedClickable(
                     onClick = {
-                        if (message.isOutgoing && message.status == MessageStatus.FAILED) {
+                        if (isSelectionMode) {
+                            onBubbleClick()
+                        } else if (message.isOutgoing && message.status == MessageStatus.FAILED) {
                             onResendClick(message)
                         } else {
                             onBubbleClick()
@@ -236,7 +354,9 @@ fun MessageBubble(
                                 .clip(RoundedCornerShape(9.dp))
                                 .combinedClickable(
                                     onClick = {
-                                        if (imageBitmap != null && message.mediaPath != null) {
+                                        if (isSelectionMode) {
+                                            onBubbleClick()
+                                        } else if (imageBitmap != null && message.mediaPath != null) {
                                             onImageClick(message.mediaPath)
                                         } else if (missingFileForReceiver) {
                                             val tid = message.transferId ?: return@combinedClickable
@@ -406,19 +526,23 @@ fun MessageBubble(
                                 .background(Color(0xFF141E24))
                                 .combinedClickable(
                                     onClick = {
-                                        when {
-                                            hasLocal -> onOpenMediaClick(message)
-                                            isMissingForReceiver -> {
-                                                val tid = message.transferId ?: return@combinedClickable
-                                                if (message.transferState == FileTransferState.FAILED) {
-                                                    onReceiveOrResumeClick(tid)
-                                                } else {
-                                                    onRequestResendClick(tid)
+                                        if (isSelectionMode) {
+                                            onBubbleClick()
+                                        } else {
+                                            when {
+                                                hasLocal -> onOpenMediaClick(message)
+                                                isMissingForReceiver -> {
+                                                    val tid = message.transferId ?: return@combinedClickable
+                                                    if (message.transferState == FileTransferState.FAILED) {
+                                                        onReceiveOrResumeClick(tid)
+                                                    } else {
+                                                        onRequestResendClick(tid)
+                                                    }
                                                 }
-                                            }
-                                            !message.isOutgoing && message.transferId != null -> {
-                                                // Allow tapping a stuck/stalled download to resume immediately
-                                                onReceiveOrResumeClick(message.transferId)
+                                                !message.isOutgoing && message.transferId != null -> {
+                                                    // Allow tapping a stuck/stalled download to resume immediately
+                                                    onReceiveOrResumeClick(message.transferId)
+                                                }
                                             }
                                         }
                                     },
@@ -575,19 +699,23 @@ fun MessageBubble(
                                 .background(colors.chipInactive.copy(alpha = 0.7f))
                                 .combinedClickable(
                                     onClick = {
-                                        when {
-                                            hasLocal -> onOpenMediaClick(message)
-                                            isMissingForReceiver -> {
-                                                val tid = message.transferId ?: return@combinedClickable
-                                                if (message.transferState == FileTransferState.FAILED) {
-                                                    onReceiveOrResumeClick(tid)
-                                                } else {
-                                                    onRequestResendClick(tid)
+                                        if (isSelectionMode) {
+                                            onBubbleClick()
+                                        } else {
+                                            when {
+                                                hasLocal -> onOpenMediaClick(message)
+                                                isMissingForReceiver -> {
+                                                    val tid = message.transferId ?: return@combinedClickable
+                                                    if (message.transferState == FileTransferState.FAILED) {
+                                                        onReceiveOrResumeClick(tid)
+                                                    } else {
+                                                        onRequestResendClick(tid)
+                                                    }
                                                 }
-                                            }
-                                            !message.isOutgoing && message.transferId != null -> {
-                                                // Allow tapping a stuck/stalled download to resume immediately
-                                                onReceiveOrResumeClick(message.transferId)
+                                                !message.isOutgoing && message.transferId != null -> {
+                                                    // Allow tapping a stuck/stalled download to resume immediately
+                                                    onReceiveOrResumeClick(message.transferId)
+                                                }
                                             }
                                         }
                                     },
@@ -691,6 +819,9 @@ fun MessageBubble(
                     }
 
                     MessageType.TEXT -> {
+                        val (quote, bodyText) = remember(message.content) {
+                            ReplyCodec.parse(message.content)
+                        }
                         if (!message.isOutgoing && message.senderDisplayName.isNotBlank()) {
                             Text(
                                 text = message.senderDisplayName,
@@ -700,8 +831,51 @@ fun MessageBubble(
                             )
                             Spacer(modifier = Modifier.height(1.dp))
                         }
+                        if (quote != null) {
+                            val accent = if (quote.isSelf) colors.accentGreen else Color(0xFF9C8CFF)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 4.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(Color.Black.copy(alpha = 0.16f))
+                                    .clickable {
+                                        if (quote.messageId.isNotBlank()) onQuoteClick(quote.messageId)
+                                    }
+                                    .padding(end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.5.dp)
+                                        .height(38.dp)
+                                        .background(accent)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .padding(vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = quote.authorName,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = quote.snippet.ifBlank { "Message" },
+                                        fontSize = 12.sp,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                         Text(
-                            text = message.content,
+                            text = bodyText,
                             fontSize = 15.sp,
                             lineHeight = 20.sp,
                             color = colors.textPrimary
@@ -759,6 +933,7 @@ fun MessageBubble(
                 )
             }
         }
+    }
     }
 }
 

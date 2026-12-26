@@ -9,6 +9,7 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +39,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.rounded.Close
@@ -131,7 +133,34 @@ fun ChatScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var menuExpanded by remember { mutableStateOf(false) }
     var longPressedMessage by remember { mutableStateOf<Message?>(null) }
+    var selectedMessageIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showMultiDeleteDialog by remember { mutableStateOf(false) }
     var showGroupManage by remember { mutableStateOf(false) }
+
+    val selectedMessages = remember(state.messages, selectedMessageIds) {
+        if (selectedMessageIds.isEmpty()) emptyList()
+        else state.messages.filter { it.id in selectedMessageIds && !it.isDeleted && !it.isSystemMessage }
+    }
+    val isSelectionMode = selectedMessages.isNotEmpty()
+
+    LaunchedEffect(selectedMessages.size) {
+        if (selectedMessageIds.isNotEmpty() && selectedMessages.isEmpty()) {
+            selectedMessageIds = emptySet()
+        }
+    }
+
+    BackHandler(enabled = isSelectionMode) {
+        selectedMessageIds = emptySet()
+    }
+
+    fun toggleMessageSelection(msg: Message) {
+        if (msg.isDeleted || msg.isSystemMessage || msg.type == com.vaultchat.app.domain.model.MessageType.SYSTEM) return
+        selectedMessageIds = if (msg.id in selectedMessageIds) {
+            selectedMessageIds - msg.id
+        } else {
+            selectedMessageIds + msg.id
+        }
+    }
     var showDisappearingSheet by remember { mutableStateOf(false) }
     var activeVideoPlayback by remember { mutableStateOf<Pair<java.io.File, String>?>(null) }
     var roomRefreshKey by remember { mutableIntStateOf(0) }
@@ -264,6 +293,82 @@ fun ChatScreen(
 
     Scaffold(
         topBar = {
+            if (isSelectionMode) {
+                val allText = selectedMessages.all { it.type == com.vaultchat.app.domain.model.MessageType.TEXT }
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = { selectedMessageIds = emptySet() }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Cancel selection",
+                                tint = Color.White
+                            )
+                        }
+                    },
+                    title = {
+                        Text(
+                            text = selectedMessages.size.toString(),
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    },
+                    actions = {
+                        if (selectedMessages.size == 1) {
+                            val single = selectedMessages.first()
+                            IconButton(
+                                onClick = {
+                                    viewModel.onReplyToMessage(single)
+                                    selectedMessageIds = emptySet()
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Reply,
+                                    contentDescription = "Reply",
+                                    tint = Color.White
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    viewModel.onInspectMessage(single)
+                                    selectedMessageIds = emptySet()
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Info,
+                                    contentDescription = "Encryption info",
+                                    tint = Color.White
+                                )
+                            }
+                        }
+                        if (allText) {
+                            IconButton(
+                                onClick = {
+                                    val copied = selectedMessages.joinToString("\n") {
+                                        com.vaultchat.app.domain.model.ReplyCodec.stripHeader(it.content)
+                                    }
+                                    clipboardManager.setText(AnnotatedString(copied))
+                                    selectedMessageIds = emptySet()
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy selected",
+                                    tint = Color.White
+                                )
+                            }
+                        }
+                        IconButton(onClick = { showMultiDeleteDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = "Delete selected",
+                                tint = Color.White
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.topBarContainer)
+                )
+            } else {
             TopAppBar(
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
@@ -447,6 +552,7 @@ fun ChatScreen(
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.topBarContainer)
             )
+            }
         },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
     ) { innerPadding ->
@@ -538,13 +644,25 @@ fun ChatScreen(
                             },
                             onReceiveOrResumeClick = { tid -> viewModel.onReceiveOrResumeFile(tid) },
                             onRequestResendClick = { tid -> viewModel.onRequestResendFile(tid) },
-                            onResendClick = { targetMsg -> viewModel.onResendMessage(targetMsg) },
-                            onBubbleClick = {
-                                if (!message.isDeleted && message.type != com.vaultchat.app.domain.model.MessageType.IMAGE) {
-                                    viewModel.onInspectMessage(message)
-                                }
+                            onResendClick = { targetMsg ->
+                                if (isSelectionMode) toggleMessageSelection(targetMsg)
+                                else viewModel.onResendMessage(targetMsg)
                             },
-                            onBubbleLongClick = { longPressedMessage = message }
+                            onBubbleClick = {
+                                if (isSelectionMode) toggleMessageSelection(message)
+                            },
+                            onBubbleLongClick = { toggleMessageSelection(message) },
+                            isSelected = message.id in selectedMessageIds,
+                            isSelectionMode = isSelectionMode,
+                            onSwipeReply = { targetMsg -> viewModel.onReplyToMessage(targetMsg) },
+                            onQuoteClick = { quotedId ->
+                                val targetIdx = state.messages.indexOfFirst { it.id == quotedId }
+                                if (targetIdx >= 0) {
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem(targetIdx + 1)
+                                    }
+                                }
+                            }
                         )
                     }
 
@@ -578,10 +696,17 @@ fun ChatScreen(
                         )
                     }
                 } else {
+                    val activeReplyQuote = remember(state.replyingTo, peer?.shownName) {
+                        state.replyingTo?.let {
+                            com.vaultchat.app.domain.model.ReplyCodec.buildQuote(it, peer?.shownName.orEmpty())
+                        }
+                    }
                     ChatInputBar(
                     inputText = state.inputText,
                     isRecording = state.isRecordingVoice,
                     recordingElapsedMs = state.recordingElapsedMs,
+                    replyQuote = activeReplyQuote,
+                    onCancelReply = viewModel::onCancelReply,
                     onInputChange = viewModel::onInputChanged,
                     onSendText = viewModel::onSendText,
                     onAttachClick = { viewModel.onShowAttachmentSheet(true) },
@@ -655,6 +780,76 @@ fun ChatScreen(
         )
     }
 
+    if (showMultiDeleteDialog && selectedMessages.isNotEmpty()) {
+        val count = selectedMessages.size
+        val canDeleteForEveryone = selectedMessages.all { it.isOutgoing && !it.isDeleted }
+        AlertDialog(
+            onDismissRequest = { showMultiDeleteDialog = false },
+            containerColor = colors.receivedBubble,
+            title = {
+                Text(
+                    text = if (count == 1) "Delete message?" else "Delete $count messages?",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (canDeleteForEveryone) {
+                        TextButton(
+                            onClick = {
+                                val targets = selectedMessages
+                                showMultiDeleteDialog = false
+                                selectedMessageIds = emptySet()
+                                viewModel.onDeleteMessagesForEveryone(targets)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Delete for everyone",
+                                color = Color(0xFFD93025),
+                                modifier = Modifier.fillMaxWidth(),
+                                textAlign = TextAlign.End
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            val targets = selectedMessages
+                            showMultiDeleteDialog = false
+                            selectedMessageIds = emptySet()
+                            viewModel.onDeleteMessagesForMe(targets)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Delete for me",
+                            color = Color(0xFFD93025),
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.End
+                        )
+                    }
+                    TextButton(
+                        onClick = { showMultiDeleteDialog = false },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            color = colors.textSecondary,
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.End
+                        )
+                    }
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
     longPressedMessage?.let { targetMsg ->
         MessageActionsSheet(
             message = targetMsg,
@@ -663,7 +858,9 @@ fun ChatScreen(
                 viewModel.onResendMessage(targetMsg)
             },
             onCopy = {
-                clipboardManager.setText(AnnotatedString(targetMsg.content))
+                clipboardManager.setText(
+                    AnnotatedString(com.vaultchat.app.domain.model.ReplyCodec.stripHeader(targetMsg.content))
+                )
                 longPressedMessage = null
             },
             onInspect = {

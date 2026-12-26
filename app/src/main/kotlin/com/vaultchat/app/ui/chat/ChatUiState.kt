@@ -15,6 +15,7 @@ data class ChatUiState(
     val sessionInfo: EncryptionSessionInfo? = null,
     val isSecuritySheetVisible: Boolean = false,
     val inspectedMessage: Message? = null,
+    val replyingTo: Message? = null,
     val fullscreenImageBytes: ByteArray? = null,
     val snackbarMessage: String? = null
 )

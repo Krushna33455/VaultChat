@@ -47,6 +47,7 @@ class ChatViewModel(
     private val sessionInfo = MutableStateFlow<EncryptionSessionInfo?>(null)
     private val isSecuritySheetVisible = MutableStateFlow(false)
     private val inspectedMessage = MutableStateFlow<Message?>(null)
+    private val replyingTo = MutableStateFlow<Message?>(null)
     private val fullscreenImageBytes = MutableStateFlow<ByteArray?>(null)
     private val snackbarMessage = MutableStateFlow<String?>(null)
 
@@ -61,13 +62,14 @@ class ChatViewModel(
         val security: EncryptionSessionInfo?,
         val securityVisible: Boolean,
         val inspected: Message?,
+        val replyingTo: Message?,
         val fullscreen: ByteArray?,
         val snackbar: String?
     )
 
     private val overlays = combine(
-        combine(inputText, isRecordingVoice, recordingElapsedMs, isAttachmentSheetVisible) { i, r, e, a ->
-            arrayOf<Any?>(i, r, e, a)
+        combine(inputText, isRecordingVoice, recordingElapsedMs, isAttachmentSheetVisible, replyingTo) { i, r, e, a, rp ->
+            arrayOf<Any?>(i, r, e, a, rp)
         },
         combine(sessionInfo, isSecuritySheetVisible, inspectedMessage, fullscreenImageBytes, snackbarMessage) { s, sv, m, img, sn ->
             arrayOf<Any?>(s, sv, m, img, sn)
@@ -78,6 +80,7 @@ class ChatViewModel(
             recording = a[1] as Boolean,
             elapsed = a[2] as Long,
             attachmentSheet = a[3] as Boolean,
+            replyingTo = a[4] as Message?,
             security = b[0] as EncryptionSessionInfo?,
             securityVisible = b[1] as Boolean,
             inspected = b[2] as Message?,
@@ -117,6 +120,7 @@ class ChatViewModel(
                     sessionInfo = ov.security,
                     isSecuritySheetVisible = ov.securityVisible,
                     inspectedMessage = ov.inspected,
+                    replyingTo = ov.replyingTo,
                     fullscreenImageBytes = ov.fullscreen,
                     snackbarMessage = ov.snackbar
                 )
@@ -132,6 +136,7 @@ class ChatViewModel(
                     sessionInfo = ov.security,
                     isSecuritySheetVisible = ov.securityVisible,
                     inspectedMessage = ov.inspected,
+                    replyingTo = ov.replyingTo,
                     fullscreenImageBytes = ov.fullscreen,
                     snackbarMessage = ov.snackbar
                 )
@@ -183,14 +188,34 @@ class ChatViewModel(
         }
     }
 
+    fun onReplyToMessage(message: Message) {
+        if (message.isDeleted || message.isSystemMessage || message.type == com.vaultchat.app.domain.model.MessageType.SYSTEM) {
+            return
+        }
+        replyingTo.value = message
+    }
+
+    fun onCancelReply() {
+        replyingTo.value = null
+    }
+
     fun onSendText() {
-        val text = inputText.value.trim()
-        if (text.isEmpty()) return
+        val rawText = inputText.value.trim()
+        if (rawText.isEmpty()) return
+        val replyTarget = replyingTo.value
+        val peerName = uiState.value.chat?.peerUser?.shownName.orEmpty()
+        val payloadText = if (replyTarget != null && !replyTarget.isDeleted) {
+            val quote = com.vaultchat.app.domain.model.ReplyCodec.buildQuote(replyTarget, peerName)
+            com.vaultchat.app.domain.model.ReplyCodec.encode(quote, rawText)
+        } else {
+            rawText
+        }
         inputText.value = ""
+        replyingTo.value = null
         viewModelScope.launch {
             chatRepository.sendTypingIndicator(chatId, false)
             runCatching {
-                sendMessageUseCase.sendText(chatId, text)
+                sendMessageUseCase.sendText(chatId, payloadText)
             }.onSuccess { msg ->
                 if (msg.status == MessageStatus.FAILED) {
                     snackbarMessage.value = chatRepository.getLastConnectionError(chatId)
@@ -345,6 +370,28 @@ class ChatViewModel(
         viewModelScope.launch {
             runCatching {
                 chatRepository.deleteMessageForEveryone(message.id)
+            }.onFailure {
+                snackbarMessage.value = "Delete for everyone failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onDeleteMessagesForMe(messages: List<Message>) {
+        if (messages.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                messages.forEach { chatRepository.deleteMessageForMe(it.id) }
+            }.onFailure {
+                snackbarMessage.value = "Delete failed: ${it.message}"
+            }
+        }
+    }
+
+    fun onDeleteMessagesForEveryone(messages: List<Message>) {
+        if (messages.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                messages.forEach { chatRepository.deleteMessageForEveryone(it.id) }
             }.onFailure {
                 snackbarMessage.value = "Delete for everyone failed: ${it.message}"
             }

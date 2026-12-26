@@ -1508,8 +1508,9 @@ class ChatRepositoryImpl(
                 val (sealedContent, contentIv) = encryptionRepository.sealForStorage(
                     packet.body.toByteArray(Charsets.UTF_8)
                 )
+                val cleanIncomingPreview = com.vaultchat.app.domain.model.ReplyCodec.stripHeader(packet.body)
                 val (sealedPreview, previewIv) = encryptionRepository.sealForStorage(
-                    packet.body.toByteArray(Charsets.UTF_8)
+                    cleanIncomingPreview.toByteArray(Charsets.UTF_8)
                 )
                 val entity = MessageEntity(
                     id = packet.msgId,
@@ -1556,7 +1557,7 @@ class ChatRepositoryImpl(
                 notifier.notifyIncomingMessage(
                     chatId = activeRoom.chatId,
                     senderName = senderName,
-                    previewText = packet.body,
+                    previewText = cleanIncomingPreview,
                     timestamp = packet.ts,
                     unreadCount = nextUnread,
                     isMuted = chat?.isMuted ?: false
@@ -2211,8 +2212,9 @@ class ChatRepositoryImpl(
         val opaqueBlob = manager.encryptWirePacket(room, wirePacket)
         processedInviteMsgIds.add(msgId)
 
+        val cleanOutgoingPreview = com.vaultchat.app.domain.model.ReplyCodec.stripHeader(text)
         val (sealedContent, contentIv) = encryptionRepository.sealForStorage(text.toByteArray(Charsets.UTF_8))
-        val (sealedPreview, previewIv) = encryptionRepository.sealForStorage(text.toByteArray(Charsets.UTF_8))
+        val (sealedPreview, previewIv) = encryptionRepository.sealForStorage(cleanOutgoingPreview.toByteArray(Charsets.UTF_8))
 
         val entity = MessageEntity(
             id = msgId,

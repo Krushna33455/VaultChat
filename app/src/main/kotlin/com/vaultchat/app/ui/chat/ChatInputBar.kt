@@ -11,9 +11,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
@@ -35,7 +37,10 @@ import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.SentimentSatisfied
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.ui.text.style.TextOverflow
+import com.vaultchat.app.domain.model.ReplyQuote
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
@@ -43,6 +48,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +58,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -105,6 +113,8 @@ fun ChatInputBar(
     inputText: String,
     isRecording: Boolean,
     recordingElapsedMs: Long,
+    replyQuote: ReplyQuote? = null,
+    onCancelReply: () -> Unit = {},
     onInputChange: (String) -> Unit,
     onSendText: () -> Unit,
     onAttachClick: () -> Unit,
@@ -116,9 +126,19 @@ fun ChatInputBar(
 ) {
     val colors = VaultChatThemeTokens.colors
     val keyboardController = LocalSoftwareKeyboardController.current
+    val inputFocusRequester = remember { FocusRequester() }
     val hasText = inputText.isNotBlank()
     var showEmojiPicker by remember { mutableStateOf(false) }
     var selectedCategory by remember { mutableIntStateOf(0) }
+
+    // Auto-focus message box & open keyboard whenever user quotes/replies to a message
+    LaunchedEffect(replyQuote?.messageId) {
+        if (replyQuote != null && !isRecording) {
+            showEmojiPicker = false
+            runCatching { inputFocusRequester.requestFocus() }
+            keyboardController?.show()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -133,12 +153,77 @@ fun ChatInputBar(
             verticalAlignment = Alignment.Bottom
         ) {
             Surface(
-                shape = RoundedCornerShape(26.dp),
+                shape = RoundedCornerShape(if (replyQuote != null && !isRecording) 20.dp else 26.dp),
                 color = colors.receivedBubble,
                 shadowElevation = 1.dp,
                 modifier = Modifier.weight(1f)
             ) {
-                if (isRecording) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // WhatsApp-style quoted reply card tucked INSIDE the same rounded input pill
+                    AnimatedVisibility(visible = replyQuote != null && !isRecording) {
+                        replyQuote?.let { quote ->
+                            val accent = if (quote.isSelf) colors.accentGreen else Color(0xFF9C8CFF)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 7.dp, end = 7.dp, top = 7.dp, bottom = 2.dp)
+                                    .clip(RoundedCornerShape(13.dp))
+                                    .background(Color.Black.copy(alpha = 0.22f))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Min)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(4.dp)
+                                            .fillMaxHeight()
+                                            .background(accent)
+                                    )
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(start = 10.dp, top = 7.dp, bottom = 7.dp, end = 34.dp)
+                                    ) {
+                                        Text(
+                                            text = quote.authorName,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = accent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(1.dp))
+                                        Text(
+                                            text = quote.snippet.ifBlank { "Message" },
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = colors.textSecondary,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = onCancelReply,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(2.dp)
+                                        .size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Cancel reply",
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (isRecording) {
                     val pulse = rememberInfiniteTransition(label = "rec_pulse")
                     val dotAlpha by pulse.animateFloat(
                         initialValue = 0.25f, targetValue = 1f,
@@ -232,6 +317,7 @@ fun ChatInputBar(
                                 cursorBrush = SolidColor(colors.accentGreen),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .focusRequester(inputFocusRequester)
                                     .onFocusChanged { if (it.isFocused) showEmojiPicker = false }
                             )
                         }
@@ -246,16 +332,17 @@ fun ChatInputBar(
                                 tint = colors.textSecondary
                             )
                         }
-                        if (!hasText) {
-                            IconButton(
-                                onClick = onCameraClick,
-                                modifier = Modifier.size(38.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.CameraAlt,
-                                    contentDescription = "Open camera",
-                                    tint = colors.textSecondary
-                                )
+                            if (!hasText) {
+                                IconButton(
+                                    onClick = onCameraClick,
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.CameraAlt,
+                                        contentDescription = "Open camera",
+                                        tint = colors.textSecondary
+                                    )
+                                }
                             }
                         }
                     }
