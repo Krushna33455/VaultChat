@@ -25,6 +25,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -96,6 +97,12 @@ fun CreateInviteDialog(
         text = {
             if (generatedLink == null) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val roomChipColors = FilterChipDefaults.filterChipColors(
+                        containerColor = colors.chipInactive,
+                        selectedContainerColor = colors.chipActive,
+                        labelColor = colors.textSecondary,
+                        selectedLabelColor = MaterialTheme.colorScheme.primary
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -103,13 +110,29 @@ fun CreateInviteDialog(
                         FilterChip(
                             selected = !isGroup,
                             onClick = { roomType = InviteRoomRecord.ROOM_TYPE_PRIVATE },
-                            label = { Text("Private (2)") },
+                            label = {
+                                Text(
+                                    text = "Private",
+                                    fontWeight = if (!isGroup) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            shape = RoundedCornerShape(20.dp),
+                            border = null,
+                            colors = roomChipColors,
                             modifier = Modifier.weight(1f)
                         )
                         FilterChip(
                             selected = isGroup,
                             onClick = { roomType = InviteRoomRecord.ROOM_TYPE_GROUP },
-                            label = { Text("Group (≤12)") },
+                            label = {
+                                Text(
+                                    text = "Group",
+                                    fontWeight = if (isGroup) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            shape = RoundedCornerShape(20.dp),
+                            border = null,
+                            colors = roomChipColors,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -133,7 +156,10 @@ fun CreateInviteDialog(
                     OutlinedTextField(
                         value = chatTitle,
                         onValueChange = { chatTitle = it },
-                        label = { Text(if (isGroup) "Group name" else "Chat label (optional)") },
+                        label = { Text(if (isGroup) "Group name" else "Chat room name") },
+                        placeholder = {
+                            Text(if (isGroup) "Encrypted Group" else "Private Encrypted Chat")
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -152,7 +178,16 @@ fun CreateInviteDialog(
                                 FilterChip(
                                     selected = expiryMs == ms,
                                     onClick = { expiryMs = ms },
-                                    label = { Text(label, fontSize = 11.5.sp) }
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (expiryMs == ms) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(20.dp),
+                                    border = null,
+                                    colors = roomChipColors
                                 )
                             }
                         }

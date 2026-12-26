@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -28,8 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
@@ -39,7 +39,6 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,8 +50,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -83,7 +81,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
     chatRepository: ChatRepository,
@@ -95,8 +92,10 @@ fun ProfileScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var profile by remember { mutableStateOf(chatRepository.getOwnerProfile()) }
-    var fullName by remember(profile?.userId) { mutableStateOf(profile?.fullName.orEmpty()) }
-    var username by remember(profile?.userId) { mutableStateOf(profile?.username.orEmpty()) }
+    val fullName = profile?.fullName.orEmpty().ifBlank { "Vault User" }
+    val username = profile?.username.orEmpty()
+
+    var showEditDialog by remember { mutableStateOf(false) }
     var showRecoverySection by remember { mutableStateOf(false) }
     var showPhrase by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
@@ -109,9 +108,39 @@ fun ProfileScreen(
         chatRepository.getOwnerContactLink().orEmpty()
     }
     val rawQrBitmap = remember(contactLink) {
-        if (contactLink.isNotBlank()) IdentitySeedManager.generateQrBitmap(contactLink, 900) else null
+        if (contactLink.isNotBlank()) IdentitySeedManager.generateQrBitmap(contactLink, 720) else null
     }
     val qrBitmap = remember(rawQrBitmap) { rawQrBitmap?.asImageBitmap() }
+
+    fun shareQrImage() {
+        val bmp = rawQrBitmap ?: return
+        scope.launch {
+            val qrUri = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(context.cacheDir, "captures").apply { mkdirs() }
+                    val outFile = File(dir, "vaultchat_profile_qr.png")
+                    FileOutputStream(outFile).use { fos ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                    }
+                    FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        outFile
+                    )
+                }.getOrNull()
+            }
+            if (qrUri != null) {
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/png"
+                    putExtra(Intent.EXTRA_STREAM, qrUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(share, "Share QR"))
+            } else {
+                snackbarHostState.showSnackbar("Failed to share QR")
+            }
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -149,28 +178,7 @@ fun ProfileScreen(
     }
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                            tint = Color.White
-                        )
-                    }
-                },
-                title = {
-                    Text(
-                        text = "My Profile",
-                        color = Color.White,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 18.sp
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.topBarContainer)
-            )
-        },
+        containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
     ) { innerPadding ->
         Column(
@@ -178,11 +186,40 @@ fun ProfileScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Avatar with initials
+            // Telegram-style floating top bar with circular back button
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = colors.chipInactive,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onNavigateBack)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Centered Avatar + Name + @username (Telegram style)
             val initials = remember(fullName, username) {
                 fullName.ifBlank { username }
                     .trim()
@@ -194,58 +231,81 @@ fun ProfileScreen(
             }
             Box(
                 modifier = Modifier
-                    .size(84.dp)
+                    .size(96.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.primary),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = initials,
-                    fontSize = 30.sp,
+                    fontSize = 34.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White
                 )
             }
 
-            // Full name & @username
-            OutlinedTextField(
-                value = fullName,
-                onValueChange = { fullName = it },
-                label = { Text("Full name") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Text(
+                text = fullName,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.textPrimary,
+                textAlign = TextAlign.Center
             )
-            OutlinedTextField(
-                value = username,
-                onValueChange = { username = it.removePrefix("@") },
-                label = { Text("Username") },
-                prefix = { Text("@") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Button(
-                onClick = {
-                    scope.launch {
-                        profile = chatRepository.updateOwnerProfile(fullName, username)
-                        snackbarHostState.showSnackbar("Profile saved")
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Save Profile", color = Color.White)
+            if (username.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "@$username",
+                    fontSize = 14.sp,
+                    color = colors.textSecondary,
+                    textAlign = TextAlign.Center
+                )
             }
 
-            // Full-width 1:1 QR Code
+            Spacer(modifier = Modifier.height(20.dp))
+
+            // Telegram-style 3 rounded pill action tiles
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ProfileActionTile(
+                    icon = Icons.Rounded.Edit,
+                    label = "Edit Info",
+                    containerColor = colors.chipInactive,
+                    contentColor = colors.textPrimary,
+                    onClick = { showEditDialog = true },
+                    modifier = Modifier.weight(1f)
+                )
+                ProfileActionTile(
+                    icon = Icons.Rounded.Share,
+                    label = "Share QR",
+                    containerColor = colors.chipInactive,
+                    contentColor = colors.textPrimary,
+                    onClick = { shareQrImage() },
+                    modifier = Modifier.weight(1f)
+                )
+                ProfileActionTile(
+                    icon = Icons.Rounded.Key,
+                    label = "Recovery",
+                    containerColor = if (showRecoverySection) colors.chipActive else colors.chipInactive,
+                    contentColor = if (showRecoverySection) MaterialTheme.colorScheme.primary else colors.textPrimary,
+                    onClick = { showRecoverySection = !showRecoverySection },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(26.dp))
+
+            // Clean, compact, crisp QR card (compact v2 QR = large clear dots like PhonePe/Instagram)
             if (qrBitmap != null) {
-                Spacer(modifier = Modifier.height(4.dp))
                 Surface(
                     color = Color.White,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(20.dp),
                     shadowElevation = 2.dp,
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .size(230.dp)
                         .aspectRatio(1f)
                 ) {
                     Image(
@@ -254,189 +314,123 @@ fun ProfileScreen(
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(12.dp)
+                            .padding(14.dp)
                     )
                 }
 
+                Spacer(modifier = Modifier.height(10.dp))
+
                 Text(
                     text = "Scan me",
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = colors.textSecondary,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
+                    textAlign = TextAlign.Center
                 )
-
-                Button(
-                    onClick = {
-                        val bmp = rawQrBitmap ?: return@Button
-                        scope.launch {
-                            val qrUri = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val dir = File(context.cacheDir, "captures").apply { mkdirs() }
-                                    val outFile = File(dir, "vaultchat_profile_qr.png")
-                                    FileOutputStream(outFile).use { fos ->
-                                        bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
-                                    }
-                                    FileProvider.getUriForFile(
-                                        context,
-                                        "${context.packageName}.fileprovider",
-                                        outFile
-                                    )
-                                }.getOrNull()
-                            }
-                            if (qrUri != null) {
-                                val share = Intent(Intent.ACTION_SEND).apply {
-                                    type = "image/png"
-                                    putExtra(Intent.EXTRA_STREAM, qrUri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(share, "Share QR"))
-                            } else {
-                                snackbarHostState.showSnackbar("Failed to share QR")
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Rounded.Share, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Share QR", color = Color.White, fontWeight = FontWeight.Medium)
-                }
             }
 
-            // Hidden dropdown for Recovery & Backup
-            Surface(
-                color = colors.chipInactive,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
+            Spacer(modifier = Modifier.height(22.dp))
+
+            // Hidden Recovery & Backup dropdown section (toggled by Recovery pill)
+            AnimatedVisibility(visible = showRecoverySection) {
+                Surface(
+                    color = colors.chipInactive,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 24.dp)
+                ) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { showRecoverySection = !showRecoverySection }
-                            .padding(horizontal = 14.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Key,
-                                contentDescription = null,
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = "Recovery & Backup",
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 14.sp,
-                                color = colors.textPrimary
-                            )
-                        }
-                        Icon(
-                            imageVector = if (showRecoverySection) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = if (showRecoverySection) "Hide recovery options" else "Show recovery options",
-                            tint = colors.textSecondary
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showRecoverySection) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        Surface(
+                            color = colors.encryptionBannerBg,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Surface(
-                                color = colors.encryptionBannerBg,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            text = "12-Word Recovery Phrase",
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 13.5.sp,
-                                            color = colors.encryptionBannerText
-                                        )
-                                        IconButton(
-                                            onClick = { showPhrase = !showPhrase },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (showPhrase) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                contentDescription = "Toggle phrase",
-                                                tint = colors.encryptionBannerText,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
                                     Text(
-                                        text = if (showPhrase) {
-                                            profile?.recoveryPhrase.orEmpty()
-                                        } else {
-                                            "•••• •••• •••• •••• •••• •••• •••• •••• •••• •••• •••• ••••"
-                                        },
-                                        fontSize = 12.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = colors.textPrimary
+                                        text = "12-Word Recovery Phrase",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.5.sp,
+                                        color = colors.encryptionBannerText
                                     )
-                                    if (showPhrase) {
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        OutlinedButton(
-                                            onClick = {
-                                                profile?.recoveryPhrase?.let { copyToClipboard(context, it) }
-                                                scope.launch { snackbarHostState.showSnackbar("Recovery phrase copied") }
-                                            },
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(15.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Copy Phrase")
-                                        }
+                                    IconButton(
+                                        onClick = { showPhrase = !showPhrase },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (showPhrase) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = "Toggle phrase",
+                                            tint = colors.encryptionBannerText,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = if (showPhrase) {
+                                        profile?.recoveryPhrase.orEmpty()
+                                    } else {
+                                        "•••• •••• •••• •••• •••• •••• •••• •••• •••• •••• •••• ••••"
+                                    },
+                                    fontSize = 12.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = colors.textPrimary
+                                )
+                                if (showPhrase) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = {
+                                            profile?.recoveryPhrase?.let { copyToClipboard(context, it) }
+                                            scope.launch { snackbarHostState.showSnackbar("Recovery phrase copied") }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Copy Phrase")
                                     }
                                 }
                             }
+                        }
 
+                        OutlinedButton(
+                            onClick = { showRestoreDialog = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.Restore, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Restore Account")
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             OutlinedButton(
-                                onClick = { showRestoreDialog = true },
-                                modifier = Modifier.fillMaxWidth()
+                                onClick = { showExportDialog = true },
+                                modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Rounded.Restore, null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Restore Account")
+                                Icon(Icons.Rounded.Upload, null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Export", fontSize = 12.sp)
                             }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            OutlinedButton(
+                                onClick = { importLauncher.launch(arrayOf("*/*")) },
+                                modifier = Modifier.weight(1f)
                             ) {
-                                OutlinedButton(
-                                    onClick = { showExportDialog = true },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.Rounded.Upload, null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Export", fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = { importLauncher.launch(arrayOf("*/*")) },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Import", fontSize = 12.sp)
-                                }
+                                Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Import", fontSize = 12.sp)
                             }
                         }
                     }
@@ -446,11 +440,57 @@ fun ProfileScreen(
         }
     }
 
+    // Edit Profile Dialog (opened via "Edit Info" pill button)
+    if (showEditDialog) {
+        var draftName by remember(profile) { mutableStateOf(fullName) }
+        var draftUser by remember(profile) { mutableStateOf(username) }
+        AlertDialog(
+            onDismissRequest = { showEditDialog = false },
+            containerColor = MaterialTheme.colorScheme.background,
+            title = { Text("Edit Profile", fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it },
+                        label = { Text("Full name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = draftUser,
+                        onValueChange = { draftUser = it.removePrefix("@") },
+                        label = { Text("Username") },
+                        prefix = { Text("@") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            profile = chatRepository.updateOwnerProfile(draftName, draftUser)
+                            showEditDialog = false
+                            snackbarHostState.showSnackbar("Profile saved")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                ) { Text("Save", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showRestoreDialog) {
         var phraseInput by remember { mutableStateOf("") }
         var err by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showRestoreDialog = false },
+            containerColor = MaterialTheme.colorScheme.background,
             title = { Text("Restore Account") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -470,17 +510,20 @@ fun ProfileScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    scope.launch {
-                        runCatching {
-                            chatRepository.restoreAccountFromPhrase(phraseInput)
-                        }.onSuccess { restored ->
-                            profile = restored
-                            showRestoreDialog = false
-                            snackbarHostState.showSnackbar("Account restored")
-                        }.onFailure { err = it.message }
-                    }
-                }) { Text("Restore") }
+                Button(
+                    onClick = {
+                        scope.launch {
+                            runCatching {
+                                chatRepository.restoreAccountFromPhrase(phraseInput)
+                            }.onSuccess { restored ->
+                                profile = restored
+                                showRestoreDialog = false
+                                snackbarHostState.showSnackbar("Account restored")
+                            }.onFailure { err = it.message }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                ) { Text("Restore", color = Color.White) }
             },
             dismissButton = {
                 TextButton(onClick = { showRestoreDialog = false }) { Text("Cancel") }
@@ -492,6 +535,7 @@ fun ProfileScreen(
         var pass by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showExportDialog = false },
+            containerColor = MaterialTheme.colorScheme.background,
             title = { Text("Save Backup") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -517,8 +561,9 @@ fun ProfileScreen(
                         pendingExportPass = pass
                         showExportDialog = false
                         exportLauncher.launch("vaultchat_backup.vcbackup")
-                    }
-                ) { Text("Choose Location") }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                ) { Text("Choose Location", color = Color.White) }
             },
             dismissButton = {
                 TextButton(onClick = { showExportDialog = false }) { Text("Cancel") }
@@ -531,6 +576,7 @@ fun ProfileScreen(
         var err by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showImportPassDialog = false; pendingImportBytes = null },
+            containerColor = MaterialTheme.colorScheme.background,
             title = { Text("Restore Backup") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -546,25 +592,66 @@ fun ProfileScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val bytes = pendingImportBytes ?: return@Button
-                    scope.launch {
-                        runCatching {
-                            chatRepository.importEncryptedBackup(bytes, pass)
-                        }.onSuccess { restored ->
-                            profile = restored
-                            fullName = restored?.fullName.orEmpty()
-                            username = restored?.username.orEmpty()
-                            pendingImportBytes = null
-                            showImportPassDialog = false
-                            snackbarHostState.showSnackbar("Backup restored")
-                        }.onFailure { err = it.message }
-                    }
-                }) { Text("Restore") }
+                Button(
+                    onClick = {
+                        val bytes = pendingImportBytes ?: return@Button
+                        scope.launch {
+                            runCatching {
+                                chatRepository.importEncryptedBackup(bytes, pass)
+                            }.onSuccess { restored ->
+                                profile = restored
+                                pendingImportBytes = null
+                                showImportPassDialog = false
+                                snackbarHostState.showSnackbar("Backup restored")
+                            }.onFailure { err = it.message }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                ) { Text("Restore", color = Color.White) }
             },
             dismissButton = {
                 TextButton(onClick = { showImportPassDialog = false; pendingImportBytes = null }) { Text("Cancel") }
             }
         )
+    }
+}
+
+@Composable
+private fun ProfileActionTile(
+    icon: ImageVector,
+    label: String,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentColor,
+                modifier = Modifier.size(22.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = contentColor,
+                maxLines = 1
+            )
+        }
     }
 }

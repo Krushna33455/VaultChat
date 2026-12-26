@@ -163,7 +163,7 @@ class IdentitySeedManager(
         fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
             return runCatching {
                 val hints = mapOf(
-                    EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+                    EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
                     EncodeHintType.MARGIN to 1
                 )
                 val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
@@ -178,6 +178,20 @@ class IdentitySeedManager(
                     setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
                 }
             }.getOrNull()
+        }
+
+        private val P256_P = BigInteger(1, "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF".chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+        private val P256_A = P256_P.subtract(BigInteger.valueOf(3))
+        private val P256_B = BigInteger(1, "5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B".chunked(2).map { it.toInt(16).toByte() }.toByteArray())
+        private val P256_SQRT_EXP = P256_P.add(BigInteger.ONE).shiftRight(2)
+
+        private fun fixed32(value: BigInteger): ByteArray {
+            val raw = value.toByteArray()
+            val out = ByteArray(32)
+            val srcPos = if (raw.size > 32) raw.size - 32 else 0
+            val copyLen = raw.size - srcPos
+            System.arraycopy(raw, srcPos, out, 32 - copyLen, copyLen)
+            return out
         }
     }
 
@@ -227,24 +241,75 @@ class IdentitySeedManager(
             profile
         }
 
+    /**
+     * Compact binary v2 QR link (~70 chars total instead of ~340 JSON chars) using a
+     * 33-byte compressed NIST P-256 public key so the QR has far fewer, larger, clearer dots.
+     */
     fun buildContactLink(profile: OwnerProfileRecord = getOrCreateProfile()): String {
-        val payload = ContactCardPayload(
-            v = 1,
-            id = profile.userId,
-            h = profile.hashId,
-            p = profile.ecPubBase64,
-            n = profile.fullName,
-            u = profile.username
-        )
-        val encoded = b64UrlEnc.encodeToString(json.encodeToString(payload).toByteArray(Charsets.UTF_8))
-        return "$CONTACT_PREFIX$encoded"
+        val spkiBytes = b64UrlDec.decode(profile.ecPubBase64)
+        val kf = KeyFactory.getInstance("EC")
+        val pubKey = kf.generatePublic(java.security.spec.X509EncodedKeySpec(spkiBytes)) as ECPublicKey
+        val point = pubKey.w
+        val prefix = if (point.affineY.testBit(0)) 0x03.toByte() else 0x02.toByte()
+        val xBytes = fixed32(point.affineX)
+        val nameBytes = profile.fullName.trim().take(32).toByteArray(Charsets.UTF_8)
+        val userBytes = profile.username.trim().take(24).toByteArray(Charsets.UTF_8)
+        val buf = ByteBuffer.allocate(1 + 1 + 32 + 1 + nameBytes.size + 1 + userBytes.size)
+        buf.put(0x02.toByte()) // Compact v2 format
+        buf.put(prefix).put(xBytes)
+        buf.put(nameBytes.size.toByte()).put(nameBytes)
+        buf.put(userBytes.size.toByte()).put(userBytes)
+        return "$CONTACT_PREFIX${b64UrlEnc.encodeToString(buf.array())}"
     }
 
     fun parseContactLink(raw: String): ContactCardPayload {
         val link = extractContactLink(raw)
             ?: throw IllegalArgumentException("Invalid contact link or QR code.")
         val fragment = link.removePrefix(CONTACT_PREFIX)
-        val decoded = b64UrlDec.decode(fragment).toString(Charsets.UTF_8)
+        val bytes = b64UrlDec.decode(fragment)
+        if (bytes.size >= 36 && bytes[0] == 0x02.toByte()) {
+            val buf = ByteBuffer.wrap(bytes)
+            buf.get() // version 0x02
+            val prefix = buf.get().toInt() and 0xFF
+            require(prefix == 0x02 || prefix == 0x03) { "Invalid compressed key prefix" }
+            val xBytes = ByteArray(32).also { buf.get(it) }
+            val nameLen = buf.get().toInt() and 0xFF
+            val name = ByteArray(nameLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+            val userLen = if (buf.hasRemaining()) buf.get().toInt() and 0xFF else 0
+            val username = if (userLen > 0 && buf.remaining() >= userLen) {
+                ByteArray(userLen).also { buf.get(it) }.toString(Charsets.UTF_8)
+            } else ""
+
+            val x = BigInteger(1, xBytes)
+            val rhs = x.pow(3).add(P256_A.multiply(x)).add(P256_B).mod(P256_P)
+            var y = rhs.modPow(P256_SQRT_EXP, P256_P)
+            require(y.pow(2).mod(P256_P) == rhs) { "Invalid curve point in QR code" }
+            if (y.testBit(0) != (prefix == 0x03)) {
+                y = P256_P.subtract(y)
+            }
+            val params = AlgorithmParameters.getInstance("EC").apply {
+                init(ECGenParameterSpec("secp256r1"))
+            }
+            val ecSpec = params.getParameterSpec(ECParameterSpec::class.java)
+            val pubKey = KeyFactory.getInstance("EC")
+                .generatePublic(ECPublicKeySpec(ECPoint(x, y), ecSpec)) as ECPublicKey
+            val spkiBytes = pubKey.encoded
+            val pubB64 = b64UrlEnc.encodeToString(spkiBytes)
+            val userId = MessageDigest.getInstance("SHA-256").digest(spkiBytes)
+                .joinToString("") { "%02x".format(it) }
+            val hashId = deriveHashId(userId)
+            return ContactCardPayload(
+                v = 1,
+                id = userId,
+                h = hashId,
+                p = pubB64,
+                n = name.ifBlank { username.ifBlank { "Vault User" } },
+                u = username
+            )
+        }
+
+        // Backwards compatibility with legacy JSON v1 QR codes
+        val decoded = bytes.toString(Charsets.UTF_8)
         val payload = json.decodeFromString<ContactCardPayload>(decoded)
         require(payload.v == 1 && payload.id.isNotBlank() && payload.p.isNotBlank()) {
             "Unsupported or corrupted contact QR code"

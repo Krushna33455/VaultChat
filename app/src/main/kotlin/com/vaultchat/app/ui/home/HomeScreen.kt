@@ -819,9 +819,12 @@ private fun ChatListRow(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                         }
+                        val isDeletedPreview = chat.lastMessagePreview == "You deleted this message" ||
+                            chat.lastMessagePreview == "This message was deleted"
                         Text(
                             text = chat.lastMessagePreview,
                             fontSize = 14.sp,
+                            fontStyle = if (isDeletedPreview) androidx.compose.ui.text.font.FontStyle.Italic else androidx.compose.ui.text.font.FontStyle.Normal,
                             color = colors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
