@@ -51,6 +51,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -93,8 +94,96 @@ class ChatRepositoryImpl(
     private var initialized = false
     private val processedInviteMsgIds = ConcurrentHashMap.newKeySet<String>()
     private val lastSyncByChatMs = ConcurrentHashMap<String, Long>()
+    private val lastProgressDbWriteMs = ConcurrentHashMap<String, Long>()
     private val lastPresencePingByChatMs = ConcurrentHashMap<String, Long>()
     private val connectionErrorsByChatId = ConcurrentHashMap<String, String>()
+    private data class PendingDeleteEntry(
+        val chatId: String,
+        val msgId: String,
+        val transferId: String,
+        val ts: Long
+    )
+    private val pendingDeleteLock = Any()
+    private val pendingDeletes = ConcurrentHashMap<String, PendingDeleteEntry>()
+    private val pendingDeletesFile: java.io.File? = appContext?.noBackupFilesDir?.let {
+        java.io.File(it, "pending_deletes.enc")
+    }
+    @Volatile
+    private var pendingDeletesLoaded = false
+
+    private fun ensurePendingDeletesLoaded() {
+        if (pendingDeletesLoaded) return
+        synchronized(pendingDeleteLock) {
+            if (pendingDeletesLoaded) return
+            pendingDeletesLoaded = true
+            val file = pendingDeletesFile ?: return
+            if (!file.exists()) return
+            runCatching {
+                val raw = file.readBytes()
+                if (raw.size <= 4) return
+                val din = java.io.DataInputStream(java.io.ByteArrayInputStream(raw))
+                val ivLen = din.readInt()
+                val iv = ByteArray(ivLen).also { din.readFully(it) }
+                val ct = ByteArray(raw.size - 4 - ivLen).also { din.readFully(it) }
+                val plain = encryptionRepository.unsealFromStorage(ct, iv)
+                val pin = java.io.DataInputStream(java.io.ByteArrayInputStream(plain))
+                val count = pin.readInt()
+                val cutoff = System.currentTimeMillis() - 30L * 24L * 3600_000L
+                repeat(count) {
+                    val chatId = pin.readUTF()
+                    val msgId = pin.readUTF()
+                    val transferId = pin.readUTF()
+                    val ts = pin.readLong()
+                    if (ts >= cutoff) {
+                        pendingDeletes["$chatId|$msgId"] = PendingDeleteEntry(chatId, msgId, transferId, ts)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistPendingDeletes() {
+        val file = pendingDeletesFile ?: return
+        synchronized(pendingDeleteLock) {
+            runCatching {
+                val entries = pendingDeletes.values.toList()
+                if (entries.isEmpty()) {
+                    file.delete()
+                    return
+                }
+                val bout = java.io.ByteArrayOutputStream()
+                val pout = java.io.DataOutputStream(bout)
+                pout.writeInt(entries.size)
+                for (e in entries) {
+                    pout.writeUTF(e.chatId)
+                    pout.writeUTF(e.msgId)
+                    pout.writeUTF(e.transferId)
+                    pout.writeLong(e.ts)
+                }
+                val (ct, iv) = encryptionRepository.sealForStorage(bout.toByteArray())
+                val out = java.io.ByteArrayOutputStream()
+                val dout = java.io.DataOutputStream(out)
+                dout.writeInt(iv.size)
+                dout.write(iv)
+                dout.write(ct)
+                file.parentFile?.mkdirs()
+                file.writeBytes(out.toByteArray())
+            }
+        }
+    }
+
+    private fun enqueuePendingDelete(chatId: String, msgId: String, transferId: String, ts: Long) {
+        ensurePendingDeletesLoaded()
+        pendingDeletes["$chatId|$msgId"] = PendingDeleteEntry(chatId, msgId, transferId, ts)
+        persistPendingDeletes()
+    }
+
+    private fun clearPendingDelete(chatId: String, msgId: String) {
+        ensurePendingDeletesLoaded()
+        if (pendingDeletes.remove("$chatId|$msgId") != null) {
+            persistPendingDeletes()
+        }
+    }
     // In-memory decrypted snapshot cache for instant zero-flash WhatsApp-style chat opening
     private val cachedChatsById = ConcurrentHashMap<String, Chat>()
     private val cachedMessagesByChatId = ConcurrentHashMap<String, List<Message>>()
@@ -138,6 +227,11 @@ class ChatRepositoryImpl(
                     lastVerifiedChunk: Int,
                     isSending: Boolean
                 ) {
+                    // Throttle SQLite progress writes so Room doesn't churn during fast video transfers
+                    val now = System.currentTimeMillis()
+                    val prev = lastProgressDbWriteMs[transferId] ?: 0L
+                    if (now - prev < 800L) return
+                    lastProgressDbWriteMs[transferId] = now
                     messageDao.updateFileTransferProgress(
                         transferId = transferId,
                         state = FileTransferState.TRANSFERRING.name,
@@ -153,6 +247,7 @@ class ChatRepositoryImpl(
                     totalBytes: Long,
                     totalChunks: Int
                 ) {
+                    lastProgressDbWriteMs.remove(transferId)
                     val existing = messageDao.getMessageByTransferId(transferId)
                     messageDao.markFileDelivered(
                         transferId = transferId,
@@ -182,6 +277,7 @@ class ChatRepositoryImpl(
                     bytesSent: Long,
                     lastChunk: Int
                 ) {
+                    lastProgressDbWriteMs.remove(transferId)
                     // Keep isFileDelivered = false until receiver verifies SHA-256 and returns FILE_ACK!
                     messageDao.updateFileTransferProgress(
                         transferId = transferId,
@@ -192,6 +288,7 @@ class ChatRepositoryImpl(
                 }
 
                 override suspend fun onTransferError(chatId: String, transferId: String, reason: String) {
+                    lastProgressDbWriteMs.remove(transferId)
                     val state = if (reason.contains("CACHE_MISSING", ignoreCase = true)) {
                         FileTransferState.CACHE_EXPIRED.name
                     } else {
@@ -498,14 +595,14 @@ class ChatRepositoryImpl(
                     messageCount = messageDao.countMessagesForChat(chatId)
                 ).also { chat -> cachedChatsById[chat.id] = chat }
             }
-        }
+        }.flowOn(Dispatchers.IO)
 
     override fun observeMessages(chatId: String): Flow<List<Message>> =
         messageDao.observeMessagesByChat(chatId).map { entities ->
             entities.map(::mapMessageEntity).also { list ->
                 cachedMessagesByChatId[chatId] = list
             }
-        }
+        }.flowOn(Dispatchers.IO)
 
     override suspend fun getOrCreateChatWithUser(peerUserId: String): Chat {
         val existing = chatDao.getChatByPeerId(peerUserId)
@@ -1262,6 +1359,8 @@ class ChatRepositoryImpl(
     }
 
     private suspend fun hasPendingOutgoingData(chatId: String): Boolean {
+        ensurePendingDeletesLoaded()
+        if (pendingDeletes.values.any { it.chatId == chatId }) return true
         val pendingTexts = messageDao.getMessagesByChat(chatId).any {
             it.isOutgoing && !it.isDeleted && it.type == MessageType.TEXT.name &&
                 (it.status == MessageStatus.FAILED.name || it.status == MessageStatus.SENDING.name)
@@ -1318,6 +1417,25 @@ class ChatRepositoryImpl(
         for (entity in incomingFiles) {
             val tid = entity.transferId ?: continue
             requestFileTransfer(room.chatId, tid)
+        }
+        // 4) Flush queued offline DELETE_FOR_EVERYONE commands (kept until DELETE_ACK returns)
+        ensurePendingDeletesLoaded()
+        val cutoff = System.currentTimeMillis() - 30L * 24L * 3600_000L
+        val deletesForChat = pendingDeletes.values.filter { it.chatId == room.chatId }
+        for (del in deletesForChat) {
+            if (del.ts < cutoff) {
+                clearPendingDelete(del.chatId, del.msgId)
+                continue
+            }
+            val deletePacket = InviteWireInnerPacket(
+                kind = "DELETE_FOR_EVERYONE",
+                msgId = "del_${del.msgId}_${System.currentTimeMillis()}",
+                senderId = room.localSenderId,
+                receiptTargetMsgId = del.msgId,
+                transferId = del.transferId,
+                ts = del.ts
+            )
+            rtc.sendDirectPacket(room, deletePacket)
         }
     }
 
@@ -1521,6 +1639,13 @@ class ChatRepositoryImpl(
             "DELETE_FOR_EVERYONE" -> {
                 processedInviteMsgIds.remove(packet.msgId)
                 handleIncomingDeleteForEveryone(room, packet)
+            }
+
+            "DELETE_ACK" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                if (packet.receiptTargetMsgId.isNotBlank()) {
+                    clearPendingDelete(room.chatId, packet.receiptTargetMsgId)
+                }
             }
 
             "GROUP_FULL" -> {
@@ -1735,9 +1860,20 @@ class ChatRepositoryImpl(
             packet.transferId.isNotBlank() -> messageDao.getMessageByTransferId(packet.transferId)
             else -> null
         } ?: packet.transferId.takeIf { it.isNotBlank() }?.let { messageDao.getMessageByTransferId(it) }
-        ?: return
-        // Only the original sender may delete their own message for everyone
-        if (target.isOutgoing) return
+        val ackTargetId = packet.receiptTargetMsgId.ifBlank { target?.id.orEmpty() }
+        // Always ACK (idempotent) so the sender stops retrying once we've processed the delete
+        if (ackTargetId.isNotBlank()) {
+            val ackPacket = InviteWireInnerPacket(
+                kind = "DELETE_ACK",
+                msgId = "dack_${ackTargetId}_${System.currentTimeMillis()}",
+                senderId = room.localSenderId,
+                receiptTargetMsgId = ackTargetId,
+                transferId = packet.transferId,
+                ts = System.currentTimeMillis()
+            )
+            p2pManager?.sendDirectPacket(room, ackPacket)
+        }
+        if (target == null || target.isOutgoing) return
         applyLocalMessageDeletion(target, deletedByPeer = true)
     }
 
@@ -1853,7 +1989,7 @@ class ChatRepositoryImpl(
                 timestamp = packet.ts,
                 senderId = activeRoom.peerUserId,
                 type = type.name,
-                status = MessageStatus.DELIVERED.name,
+                status = MessageStatus.SENT.name,
                 unreadCount = nextUnread
             )
         }
@@ -2567,15 +2703,27 @@ class ChatRepositoryImpl(
         applyLocalMessageDeletion(entity, deletedByPeer = false)
         val manager = inviteLinkManager ?: return
         val room = manager.getRoomByChatId(entity.chatId) ?: return
+        val now = System.currentTimeMillis()
+        // Persist locally (sealed with Keystore) until peer sends DELETE_ACK over direct P2P
+        enqueuePendingDelete(
+            chatId = room.chatId,
+            msgId = entity.id,
+            transferId = entity.transferId.orEmpty(),
+            ts = now
+        )
         val deletePacket = InviteWireInnerPacket(
             kind = "DELETE_FOR_EVERYONE",
-            msgId = "del_${entity.id}_${System.currentTimeMillis()}",
+            msgId = "del_${entity.id}_$now",
             senderId = room.localSenderId,
             receiptTargetMsgId = entity.id,
             transferId = entity.transferId.orEmpty(),
-            ts = System.currentTimeMillis()
+            ts = now
         )
-        p2pManager?.sendDirectPacket(room, deletePacket)
+        val sentNow = p2pManager?.sendDirectPacket(room, deletePacket) == true
+        if (!sentNow) {
+            // Ping presence so connection re-establishes and flushes the queued delete once peer is online
+            sendPresencePing(room, force = true)
+        }
     }
 
     override suspend fun requestResendFile(chatId: String, transferId: String) {
@@ -2777,6 +2925,14 @@ class ChatRepositoryImpl(
 
     override suspend fun updateMessageStatus(messageId: String, status: MessageStatus) {
         val message = messageDao.getMessageById(messageId) ?: return
+        // Never mark a video/file as DELIVERED (double tick) or READ (blue tick) until full local download is ACKed
+        if (message.isOutgoing &&
+            !message.transferId.isNullOrBlank() &&
+            !message.isFileDelivered &&
+            (status == MessageStatus.DELIVERED || status == MessageStatus.READ)
+        ) {
+            return
+        }
         val current = runCatching { MessageStatus.valueOf(message.status) }.getOrNull()
         if (current == MessageStatus.READ && status != MessageStatus.READ) return
 
@@ -2794,7 +2950,11 @@ class ChatRepositoryImpl(
 
     override suspend fun markChatRead(chatId: String) {
         val unreadIncoming = messageDao.getMessagesByChat(chatId)
-            .filter { !it.isOutgoing && it.status != MessageStatus.READ.name }
+            .filter {
+                !it.isOutgoing &&
+                    it.status != MessageStatus.READ.name &&
+                    (it.transferId.isNullOrBlank() || it.isFileDelivered)
+            }
         database.withTransaction {
             chatDao.resetUnreadCount(chatId)
             messageDao.markIncomingMessagesRead(chatId)

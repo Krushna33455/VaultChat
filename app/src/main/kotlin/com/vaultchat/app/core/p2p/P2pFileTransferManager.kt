@@ -104,6 +104,25 @@ class P2pFileTransferManager(
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Dedicated sequential worker keeps chunk decrypt + disk writes strictly ordered and off Main/WebRTC threads
+    private data class QueuedChunkFrame(
+        val room: InviteRoomRecord,
+        val session: ChatRtcSession,
+        val data: ByteArray
+    )
+    private val chunkQueue = kotlinx.coroutines.channels.Channel<QueuedChunkFrame>(
+        capacity = kotlinx.coroutines.channels.Channel.UNLIMITED
+    )
+
+    init {
+        scope.launch(Dispatchers.IO.limitedParallelism(1)) {
+            for (item in chunkQueue) {
+                runCatching {
+                    handleBinaryFrame(item.room, item.session, item.data)
+                }
+            }
+        }
+    }
     private val stagingDir = File(appContext.noBackupFilesDir, "p2p_staging").apply { mkdirs() }
     private val b64UrlEnc = Base64.getUrlEncoder().withoutPadding()
     private val b64UrlDec = Base64.getUrlDecoder()
@@ -115,6 +134,7 @@ class P2pFileTransferManager(
     private val sessions = ConcurrentHashMap<String, ChatRtcSession>()
     private val openWaiters = ConcurrentHashMap<String, MutableList<CompletableDeferred<Boolean>>>()
     private val incomingSpecs = ConcurrentHashMap<String, IncomingFileSpec>()
+    private val incomingFileKeys = ConcurrentHashMap<String, ByteArray>()
     private val pendingOutgoing = ConcurrentHashMap<String, OutgoingFileSpec>()
     private val activeSendJobs = ConcurrentHashMap<String, Job>()
     private val signalChunks = ConcurrentHashMap<String, ConcurrentHashMap<Int, String>>()
@@ -135,7 +155,7 @@ class P2pFileTransferManager(
         const val CONNECT_TIMEOUT_MS = 7_000L
         const val KEEPALIVE_INTERVAL_MS = 15_000L
         const val DEAD_PEER_MS = 35_000L
-        const val ACK_INTERVAL_CHUNKS = 8
+        const val ACK_INTERVAL_CHUNKS = 16
 
         val DEFAULT_STUN_SERVERS = listOf(
             "stun:stun.l.google.com:19302",
@@ -344,6 +364,7 @@ class P2pFileTransferManager(
         activeSendJobs.remove(transferId)?.cancel()
         pendingOutgoing.remove(transferId)
         incomingSpecs.remove(transferId)
+        incomingFileKeys.remove(transferId)?.let { HkdfSha256.zeroize(it) }
         deleteStagingFile(transferId)
     }
 
@@ -782,8 +803,14 @@ class P2pFileTransferManager(
                 touchIdleTimer(session)
                 val data = ByteArray(buffer.data.remaining())
                 buffer.data.get(data)
-                scope.launch {
-                    handleBinaryFrame(room, session, data)
+                // File chunks go through the dedicated sequential worker so they never race out of order;
+                // chat messages, ACKs & keepalive pings dispatch immediately on IO.
+                if (data.isNotEmpty() && data[0] == FRAME_FILE_CHUNK) {
+                    chunkQueue.trySend(QueuedChunkFrame(room, session, data))
+                } else {
+                    scope.launch {
+                        handleBinaryFrame(room, session, data)
+                    }
                 }
             }
         })
@@ -825,16 +852,22 @@ class P2pFileTransferManager(
     }
 
     private fun launchSenderLoop(room: InviteRoomRecord, session: ChatRtcSession, spec: OutgoingFileSpec) {
-        if (activeSendJobs[spec.transferId]?.isActive == true) return
+        // Cancel any previously stalled send job for this transfer so resume always starts cleanly
+        activeSendJobs.remove(spec.transferId)?.cancel()
         val job = scope.launch {
             val fileKey = inviteLinkManager.deriveP2pFileKey(room, spec.transferId)
+            var completed = false
             try {
-                val dc = session.dataChannel ?: return@launch
+                val dc = session.dataChannel ?: run {
+                    callbacks.onTransferError(room.chatId, spec.transferId, "CHANNEL_CLOSED")
+                    return@launch
+                }
                 var bytesSent = (spec.startChunk.toLong() * spec.chunkSize.toLong())
                     .coerceAtMost(spec.totalBytes)
 
                 for (chunkIdx in spec.startChunk until spec.totalChunks) {
                     if (!session.isChannelOpen || dc.state() != DataChannel.State.OPEN) {
+                        callbacks.onTransferError(room.chatId, spec.transferId, "CHANNEL_CLOSED")
                         return@launch
                     }
                     val plainChunk = mediaStore.readDecryptedChunk(
@@ -858,29 +891,45 @@ class P2pFileTransferManager(
                         ciphertext = encrypted.ciphertext
                     )
 
-                    // SCTP backpressure guard so large videos never blow up memory
+                    // SCTP backpressure guard so large videos never blow up memory or stall silently
                     var waited = 0
-                    while (dc.bufferedAmount() > MAX_BUFFERED_AMOUNT && session.isChannelOpen && waited < 600) {
+                    while (dc.bufferedAmount() > MAX_BUFFERED_AMOUNT && session.isChannelOpen && waited < 900) {
                         delay(20L)
                         waited += 1
                     }
-                    if (!session.isChannelOpen || dc.state() != DataChannel.State.OPEN) return@launch
+                    if (!session.isChannelOpen || dc.state() != DataChannel.State.OPEN) {
+                        callbacks.onTransferError(room.chatId, spec.transferId, "CHANNEL_CLOSED")
+                        return@launch
+                    }
+                    if (dc.bufferedAmount() > MAX_BUFFERED_AMOUNT) {
+                        callbacks.onTransferError(room.chatId, spec.transferId, "BUFFER_STALLED")
+                        return@launch
+                    }
 
-                    val sent = dc.send(DataChannel.Buffer(ByteBuffer.wrap(frame), true))
+                    var sent = false
+                    for (attempt in 0 until 8) {
+                        if (!session.isChannelOpen || dc.state() != DataChannel.State.OPEN) break
+                        sent = dc.send(DataChannel.Buffer(ByteBuffer.wrap(frame), true))
+                        if (sent) break
+                        delay((50L * (attempt + 1)).coerceAtMost(400L))
+                    }
                     if (!sent) {
-                        delay(60L)
-                        if (!dc.send(DataChannel.Buffer(ByteBuffer.wrap(frame), true))) return@launch
+                        callbacks.onTransferError(room.chatId, spec.transferId, "SEND_FAILED")
+                        return@launch
                     }
                     bytesSent = (bytesSent + plainChunk.size).coerceAtMost(spec.totalBytes)
                     if (chunkIdx % ACK_INTERVAL_CHUNKS == 0 || chunkIdx == spec.totalChunks - 1) {
                         callbacks.onProgress(room.chatId, spec.transferId, bytesSent, chunkIdx + 1, isSending = true)
                     }
                 }
+                completed = true
                 pendingOutgoing.remove(spec.transferId)
                 callbacks.onOutgoingTransferComplete(room.chatId, spec.transferId, spec.totalBytes, spec.totalChunks)
             } finally {
                 HkdfSha256.zeroize(fileKey)
-                activeSendJobs.remove(spec.transferId)
+                if (completed || activeSendJobs[spec.transferId] === kotlin.coroutines.coroutineContext[Job]) {
+                    activeSendJobs.remove(spec.transferId)
+                }
             }
         }
         activeSendJobs[spec.transferId] = job
@@ -989,11 +1038,21 @@ class P2pFileTransferManager(
     ) {
         val spec = incomingSpecs[transferId] ?: return
         if (chunkIndex != spec.nextExpectedChunk) {
-            // Ordered SCTP channel: ignore duplicates or out-of-sequence chunks
+            // If we got a future chunk (gap), nudge sender back to our exact nextExpectedChunk
+            if (chunkIndex > spec.nextExpectedChunk) {
+                session.dataChannel?.let { dc ->
+                    if (dc.state() == DataChannel.State.OPEN) {
+                        val ackFrame = encodeChunkAck(transferId, spec.nextExpectedChunk)
+                        dc.send(DataChannel.Buffer(ByteBuffer.wrap(ackFrame), true))
+                    }
+                }
+            }
             return
         }
 
-        val fileKey = inviteLinkManager.deriveP2pFileKey(room, transferId)
+        val fileKey = incomingFileKeys.getOrPut(transferId) {
+            inviteLinkManager.deriveP2pFileKey(room, transferId)
+        }
         try {
             val aad = chunkAad(room.roomId, transferId, chunkIndex, totalChunks)
             val verifiedPlain = aesGcmCipher.decrypt(EncryptedPayload(ciphertext, iv, aad), fileKey)
@@ -1019,11 +1078,11 @@ class P2pFileTransferManager(
 
             if (nextIdx >= totalChunks) {
                 finalizeIncomingTransfer(room, updatedSpec, fileKey)
+                incomingFileKeys.remove(transferId)?.let { HkdfSha256.zeroize(it) }
             }
         } catch (t: Throwable) {
+            incomingFileKeys.remove(transferId)?.let { HkdfSha256.zeroize(it) }
             callbacks.onTransferError(room.chatId, transferId, "Chunk auth failed: ${t.message}")
-        } finally {
-            HkdfSha256.zeroize(fileKey)
         }
     }
 

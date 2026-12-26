@@ -45,7 +45,7 @@ interface MessageDao {
     @Query("UPDATE messages SET status = :status WHERE chatId = :chatId AND isOutgoing = 1 AND status != 'READ'")
     suspend fun markOutgoingMessagesStatus(chatId: String, status: String)
 
-    @Query("UPDATE messages SET status = 'READ' WHERE chatId = :chatId AND isOutgoing = 0 AND status != 'READ'")
+    @Query("UPDATE messages SET status = 'READ' WHERE chatId = :chatId AND isOutgoing = 0 AND status != 'READ' AND (transferId IS NULL OR isFileDelivered = 1)")
     suspend fun markIncomingMessagesRead(chatId: String)
 
     @Query("UPDATE messages SET transferState = :state, bytesTransferred = :bytesTransferred, lastVerifiedChunk = :lastVerifiedChunk WHERE transferId = :transferId")

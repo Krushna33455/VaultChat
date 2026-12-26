@@ -236,6 +236,12 @@ fun ChatScreen(
         }
     }
 
+    val deliveredFilesCount = remember(state.messages) { state.messages.count { it.isFileDelivered } }
+    LaunchedEffect(deliveredFilesCount) {
+        if (deliveredFilesCount > 0) {
+            viewModel.onMarkReadIfVisible()
+        }
+    }
     LaunchedEffect(state.messages.size, state.chat?.peerUser?.isTyping) {
         if (state.messages.isNotEmpty()) {
             if (!hasScrolledInitially) {

@@ -44,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -132,12 +133,7 @@ fun MessageBubble(
                 shape = bubbleShape,
                 color = bubbleColor,
                 shadowElevation = 0.dp,
-                modifier = Modifier
-                    .widthIn(max = 280.dp)
-                    .combinedClickable(
-                        onClick = {},
-                        onLongClick = onBubbleLongClick
-                    )
+                modifier = Modifier.widthIn(max = 280.dp)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -420,6 +416,10 @@ fun MessageBubble(
                                                     onRequestResendClick(tid)
                                                 }
                                             }
+                                            !message.isOutgoing && message.transferId != null -> {
+                                                // Allow tapping a stuck/stalled download to resume immediately
+                                                onReceiveOrResumeClick(message.transferId)
+                                            }
                                         }
                                     },
                                     onLongClick = onBubbleLongClick
@@ -584,6 +584,10 @@ fun MessageBubble(
                                                 } else {
                                                     onRequestResendClick(tid)
                                                 }
+                                            }
+                                            !message.isOutgoing && message.transferId != null -> {
+                                                // Allow tapping a stuck/stalled download to resume immediately
+                                                onReceiveOrResumeClick(message.transferId)
                                             }
                                         }
                                     },
@@ -761,29 +765,33 @@ fun MessageBubble(
 @Composable
 private fun PhotoShimmerSkeleton(progress: Float?) {
     val transition = rememberInfiniteTransition(label = "photo_skeleton")
-    val shift by transition.animateFloat(
-        initialValue = -300f,
-        targetValue = 900f,
+    // Read animation State ONLY inside drawBehind so zero recompositions occur per frame
+    val shiftState = transition.animateFloat(
+        initialValue = -0.5f,
+        targetValue = 1.5f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 1200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "shimmer_shift"
     )
-    val colors = VaultChatThemeTokens.colors
-    val brush = Brush.linearGradient(
-        colors = listOf(
-            colors.chipInactive.copy(alpha = 0.55f),
-            colors.chipInactive.copy(alpha = 0.95f),
-            colors.chipInactive.copy(alpha = 0.55f)
-        ),
-        start = Offset(shift, 0f),
-        end = Offset(shift + 300f, 300f)
-    )
+    val baseColor = VaultChatThemeTokens.colors.chipInactive.copy(alpha = 0.55f)
+    val highlightColor = VaultChatThemeTokens.colors.chipInactive.copy(alpha = 0.92f)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(brush),
+            .drawBehind {
+                val w = size.width
+                val h = size.height
+                val x = w * shiftState.value
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(baseColor, highlightColor, baseColor),
+                        start = Offset(x - w * 0.35f, 0f),
+                        end = Offset(x + w * 0.35f, h)
+                    )
+                )
+            },
         contentAlignment = Alignment.Center
     ) {
         if (progress != null) {
