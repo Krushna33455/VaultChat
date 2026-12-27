@@ -47,6 +47,7 @@ import com.vaultchat.app.domain.repository.EncryptionRepository
 import com.vaultchat.app.domain.repository.UserRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -98,6 +99,10 @@ class ChatRepositoryImpl(
     private val lastSyncByChatMs = ConcurrentHashMap<String, Long>()
     private val lastProgressDbWriteMs = ConcurrentHashMap<String, Long>()
     private val lastPresencePingByChatMs = ConcurrentHashMap<String, Long>()
+    private val lastPresenceAckByChatMs = ConcurrentHashMap<String, Long>()
+    private val lastLiveReachableByChatMs = ConcurrentHashMap<String, Long>()
+    private val lastKnownOfflineTsByPeer = ConcurrentHashMap<String, Long>()
+    private val reachabilityProbeJobs = ConcurrentHashMap<String, Job>()
     private val connectionErrorsByChatId = ConcurrentHashMap<String, String>()
     // Queued READ receipts so blue ticks are never dropped if DataChannel isn't open when user opens the chat
     private val pendingReadReceiptsByChat = ConcurrentHashMap<String, java.util.concurrent.CopyOnWriteArraySet<String>>()
@@ -437,13 +442,13 @@ class ChatRepositoryImpl(
                 override suspend fun onChannelOpened(chatId: String) {
                     val room = inviteLinkManager.getRoomByChatId(chatId) ?: return
                     android.util.Log.i("VaultChatP2P", "DataChannel OPEN chat=$chatId peer=${room.peerDisplayName}")
-                    userDao.setPresence(room.peerUserId, true, System.currentTimeMillis())
+                    // Do NOT unconditionally mark peer online here: background MessageRelayService can open
+                    // a DataChannel for message delivery even while the peer's app is closed.
                     flushPendingOutgoingPackets(room)
                 }
 
                 override suspend fun onDirectPacketReceived(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
                     if (packet.senderId == room.localSenderId) return
-                    userDao.setPresence(room.peerUserId, true, System.currentTimeMillis())
                     handleVerifiedRoomPacket(room, packet, "P2P")
                 }
 
@@ -572,8 +577,10 @@ class ChatRepositoryImpl(
             scope.launch {
                 relay.topicConnected.collect { topic ->
                     val room = inviteLinkManager?.getRoomByTopic(topic) ?: return@collect
-                    // Share ONLY connection status (never messages or files!) via ntfy.sh
-                    sendPresencePing(room)
+                    if (com.vaultchat.app.core.notification.VaultChatNotifier.isAppInForeground) {
+                        // Share ONLY connection status (never messages or files!) via MQTT-WSS
+                        sendPresencePing(room)
+                    }
                 }
             }
         }
@@ -595,7 +602,7 @@ class ChatRepositoryImpl(
         identitySeedManager?.let { seedMgr ->
             runCatching {
                 val owner = seedMgr.getOrCreateProfile()
-                inviteRelayClient?.ensureSubscribed(owner.inboxTopic)
+                inviteRelayClient?.ensureSubscribed(owner.inboxTopic, subscribePresence = false)
             }
         }
         inviteLinkManager?.getAllRooms()?.forEach { room ->
@@ -645,7 +652,7 @@ class ChatRepositoryImpl(
             runCatching {
                 val chatIds = cachedChatsById.keys.toList()
                 chatIds.forEach { chatId ->
-                    prepareChatForOpen(chatId)
+                    prepareChatForOpenInternal(chatId, probePresence = false)
                 }
             }
         }
@@ -654,19 +661,28 @@ class ChatRepositoryImpl(
     /**
      * Ultra-fast pre-load executed BEFORE starting the slide transition:
      * - Decrypts ONLY the last 30 messages in parallel (<15ms even with 15+ photos).
+     * - Immediately probes live peer reachability (foreground online vs retained last-seen).
      * - Defers heavy WebRTC reconnect & disk thumbnail decoding until AFTER the slide glide lands.
      */
-    override suspend fun prepareChatForOpen(chatId: String): Unit = withContext(Dispatchers.IO) {
+    override suspend fun prepareChatForOpen(chatId: String): Unit =
+        prepareChatForOpenInternal(chatId, probePresence = true)
+
+    private suspend fun prepareChatForOpenInternal(
+        chatId: String,
+        probePresence: Boolean
+    ): Unit = withContext(Dispatchers.IO) {
         runCatching {
             val chatRow = chatDao.getChatById(chatId)
-            // Defer WebRTC teardown/reconnect until AFTER the 280ms slide glide finishes
             inviteLinkManager?.getRoomByChatId(chatId)?.let { room ->
                 if (!room.isTerminated && !room.isRemoved && !room.isExpired &&
                     blockedUsersManager?.isBlocked(room.peerUserId) != true
                 ) {
+                    if (probePresence) {
+                        startReachabilityProbe(room)
+                    }
+                    // Defer heavy WebRTC teardown/reconnect until AFTER the 280ms slide glide finishes
                     scope.launch(Dispatchers.IO) {
                         kotlinx.coroutines.delay(360L)
-                        sendPresencePing(room, force = true)
                         p2pManager?.reconnectFresh(room)
                     }
                 }
@@ -1276,7 +1292,7 @@ class ChatRepositoryImpl(
         withContext(Dispatchers.IO) {
             val seedMgr = identitySeedManager ?: return@withContext null
             val restored = seedMgr.restoreFromPhrase(phrase)
-            inviteRelayClient?.ensureSubscribed(restored.inboxTopic)
+            inviteRelayClient?.ensureSubscribed(restored.inboxTopic, subscribePresence = false)
             restored
         }
 
@@ -1302,7 +1318,7 @@ class ChatRepositoryImpl(
             val seedMgr = identitySeedManager ?: return@withContext null
             val manager = inviteLinkManager ?: return@withContext null
             val (profile, contacts) = seedMgr.importEncryptedBackup(bytes, passphrase)
-            inviteRelayClient?.ensureSubscribed(profile.inboxTopic)
+            inviteRelayClient?.ensureSubscribed(profile.inboxTopic, subscribePresence = false)
             contacts.forEach { c ->
                 val link = seedMgr.buildContactLink(
                     OwnerProfileRecord(
@@ -1567,6 +1583,7 @@ class ChatRepositoryImpl(
             packet.kind == "CALL_TOGGLE_MEDIA"
         val isEphemeral = isCallSignal ||
             packet.kind == "PEER_ONLINE" ||
+            packet.kind == "PEER_ONLINE_ACK" ||
             packet.kind == "PEER_OFFLINE" ||
             packet.kind == "SYNC_PENDING" ||
             packet.kind == "RTC_OFFER" ||
@@ -1575,7 +1592,7 @@ class ChatRepositoryImpl(
             packet.kind == "TYPING" ||
             packet.kind == "FILE_REQUEST" ||
             packet.kind == "FILE_RESEND_REQUEST"
-        if (isEphemeral && frame.serverTimeSec > 0L) {
+        if (isEphemeral && !frame.isRetained && !frame.isPresence && frame.serverTimeSec > 0L) {
             val ageSec = (System.currentTimeMillis() / 1000L) - frame.serverTimeSec
             val maxAge = if (packet.kind == "CALL_OFFER") 45L else 120L
             if (ageSec > maxAge) {
@@ -1584,7 +1601,7 @@ class ChatRepositoryImpl(
             }
         }
 
-        // ntfy.sh / MQTT carries ONLY connection-status, receipts & WebRTC signaling (plus initial pairing).
+        // MQTT-WSS carries ONLY connection-status, receipts & WebRTC signaling (plus initial pairing).
         // Zero messages, zero files, zero audio/video ever touch any server.
         when (packet.kind) {
             "JOIN_ACCEPT", "RTC_OFFER", "RTC_ANSWER", "RTC_ICE" -> {
@@ -1593,6 +1610,9 @@ class ChatRepositoryImpl(
 
             "RECEIPT" -> {
                 val status = runCatching { MessageStatus.valueOf(packet.receiptStatus) }.getOrNull() ?: return
+                if (status == MessageStatus.READ) {
+                    markPeerLiveReachable(room)
+                }
                 if (packet.receiptTargetMsgId.isNotBlank()) {
                     updateMessageStatus(packet.receiptTargetMsgId, status)
                 }
@@ -1600,6 +1620,9 @@ class ChatRepositoryImpl(
 
             "TYPING" -> {
                 processedInviteMsgIds.remove(packet.msgId)
+                if (packet.isTyping) {
+                    markPeerLiveReachable(room)
+                }
                 userRepository.setTypingStatus(room.peerUserId, packet.isTyping)
             }
 
@@ -1627,26 +1650,61 @@ class ChatRepositoryImpl(
 
             "PEER_ONLINE" -> {
                 processedInviteMsgIds.remove(packet.msgId)
+                val now = System.currentTimeMillis()
+                if (frame.isRetained) {
+                    // Do NOT blindly trust a retained PEER_ONLINE as currently online (peer may have been
+                    // force-killed before onPause ran). Store its timestamp only as a <=12h fallback.
+                    val cleanTs = sanitizeLastSeen(packet.ts, now)
+                    if (cleanTs > 0L && cleanTs > (lastKnownOfflineTsByPeer[room.peerUserId] ?: 0L)) {
+                        lastKnownOfflineTsByPeer[room.peerUserId] = cleanTs
+                    }
+                    if (com.vaultchat.app.core.notification.VaultChatNotifier.activeChatId == room.chatId) {
+                        sendPresencePing(room)
+                    }
+                    return
+                }
                 android.util.Log.i("VaultChatP2P", "PEER_ONLINE received chat=${room.chatId}")
-                userDao.setPresence(room.peerUserId, true, System.currentTimeMillis())
+                markPeerLiveReachable(room, now)
+                if (com.vaultchat.app.core.notification.VaultChatNotifier.isAppInForeground) {
+                    sendPresenceAck(room)
+                }
                 scope.launch { flushPendingMissedCalls(room) }
                 val rtc = p2pManager ?: return
                 if (rtc.isChannelOpen(room.chatId)) {
                     flushPendingOutgoingPackets(room)
-                } else {
+                } else if (room.localSenderId < room.peerUserId) {
                     // Single deterministic offerer (smaller userId) avoids simultaneous double-offer glare
-                    if (room.localSenderId < room.peerUserId) {
-                        rtc.ensureConnectionAsOfferer(room)
-                    } else {
-                        sendPresencePing(room)
-                    }
+                    rtc.ensureConnectionAsOfferer(room)
+                }
+            }
+
+            "PEER_ONLINE_ACK" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                markPeerLiveReachable(room)
+                scope.launch { flushPendingMissedCalls(room) }
+                val rtc = p2pManager ?: return
+                if (rtc.isChannelOpen(room.chatId)) {
+                    flushPendingOutgoingPackets(room)
                 }
             }
 
             "PEER_OFFLINE" -> {
                 processedInviteMsgIds.remove(packet.msgId)
+                val now = System.currentTimeMillis()
+                val lastLive = lastLiveReachableByChatMs[room.chatId] ?: 0L
+                // Ignore a stale retained offline timestamp older than a newer live online event
+                if (frame.isRetained && packet.ts > 0L && lastLive > packet.ts) {
+                    return
+                }
                 userDao.setTypingStatus(room.peerUserId, false)
-                userDao.setPresence(room.peerUserId, false, if (packet.ts > 0L) packet.ts else System.currentTimeMillis())
+                lastLiveReachableByChatMs.remove(room.chatId)
+                val cleanTs = sanitizeLastSeen(packet.ts, now)
+                if (cleanTs > 0L) {
+                    lastKnownOfflineTsByPeer[room.peerUserId] = cleanTs
+                } else {
+                    lastKnownOfflineTsByPeer.remove(room.peerUserId)
+                }
+                userDao.setPresence(room.peerUserId, false, cleanTs)
             }
 
             "CONNECTION_DENIED" -> {
@@ -1678,9 +1736,72 @@ class ChatRepositoryImpl(
                     senderId = room.localSenderId,
                     ts = now
                 )
-                if (p2pManager?.sendDirectPacket(room, pkt) != true) {
-                    val blob = manager.encryptWirePacket(room, pkt)
-                    relay.publish(room.topic, blob)
+                val blob = manager.encryptWirePacket(room, pkt)
+                // Always persist ONLY our encrypted presence timestamp on our own retained sub-topic
+                // (`<roomTopic>/p/<localSenderId>`) so peers opening our chat later see last-seen time.
+                relay.publish("${room.topic}/p/${room.localSenderId}", blob, retain = true)
+                // Also notify currently online peers immediately via DataChannel + live room topic.
+                val sentDirect = p2pManager?.sendDirectPacket(room, pkt) == true
+                if (!sentDirect || !isOnline) {
+                    relay.publish(room.topic, blob, retain = false)
+                }
+            }
+        }
+    }
+
+    private fun sanitizeLastSeen(ts: Long, now: Long = System.currentTimeMillis()): Long {
+        if (ts <= 0L) return 0L
+        // Reject wildly future clocks (>5m ahead) and enforce the 12-hour client retention window.
+        if (ts - now > 5L * 60_000L) return 0L
+        val age = now - ts
+        if (age > PRESENCE_TTL_MS) return 0L
+        return minOf(ts, now)
+    }
+
+    private suspend fun markPeerLiveReachable(room: InviteRoomRecord, now: Long = System.currentTimeMillis()) {
+        lastLiveReachableByChatMs[room.chatId] = now
+        userDao.setPresence(room.peerUserId, true, now)
+    }
+
+    private fun sendPresenceAck(room: InviteRoomRecord) {
+        val now = System.currentTimeMillis()
+        val prev = lastPresenceAckByChatMs[room.chatId] ?: 0L
+        if (now - prev < 500L) return
+        lastPresenceAckByChatMs[room.chatId] = now
+        val ack = InviteWireInnerPacket(
+            kind = "PEER_ONLINE_ACK",
+            msgId = "onack_${room.localSenderId.take(8)}_$now",
+            senderId = room.localSenderId,
+            ts = now
+        )
+        scope.launch { sendStatusPacketFast(room, ack) }
+    }
+
+    private fun startReachabilityProbe(room: InviteRoomRecord) {
+        val probeStartMs = System.currentTimeMillis()
+        inviteRelayClient?.ensureSubscribed(room.topic)
+        reachabilityProbeJobs.remove(room.chatId)?.cancel()
+        reachabilityProbeJobs[room.chatId] = scope.launch {
+            val lastLive = lastLiveReachableByChatMs[room.chatId] ?: 0L
+            val isFreshlyVerified = probeStartMs - lastLive <= LIVE_REACHABLE_FRESH_MS
+            if (!isFreshlyVerified) {
+                val cachedUser = userDao.getUserById(room.peerUserId)
+                val cachedOfflineTs = lastKnownOfflineTsByPeer[room.peerUserId]
+                    ?: if (cachedUser != null && !cachedUser.isOnline) cachedUser.lastSeenAt else 0L
+                val cleanTs = sanitizeLastSeen(cachedOfflineTs, probeStartMs)
+                userDao.setPresence(room.peerUserId, false, cleanTs)
+            }
+            sendPresencePing(room, force = true)
+            delay(REACHABILITY_PROBE_TIMEOUT_MS)
+            val updatedLive = lastLiveReachableByChatMs[room.chatId] ?: 0L
+            if (updatedLive < probeStartMs) {
+                val currentUser = userDao.getUserById(room.peerUserId)
+                if (currentUser?.isOnline == true) {
+                    val fallbackTs = sanitizeLastSeen(
+                        lastKnownOfflineTsByPeer[room.peerUserId] ?: 0L,
+                        System.currentTimeMillis()
+                    )
+                    userDao.setPresence(room.peerUserId, false, fallbackTs)
                 }
             }
         }
@@ -1714,8 +1835,11 @@ class ChatRepositoryImpl(
             ts = now
         )
         android.util.Log.i("VaultChatP2P", "Sending PEER_ONLINE ping chat=${room.chatId} force=$force")
+        val sentDirect = p2pManager?.sendDirectPacket(room, ping) == true
         val blob = manager.encryptWirePacket(room, ping)
-        scope.launch { inviteRelayClient?.publish(room.topic, blob) }
+        if (!sentDirect || force) {
+            scope.launch { inviteRelayClient?.publish(room.topic, blob, retain = false) }
+        }
         // For permanent contacts, also send an encrypted status wake ping to their permanent inbox
         // so if they deleted this chat earlier, they silently restore it and receive our real message text.
         if (room.isPermanentContact && !room.peerEcPubBase64.isNullOrBlank()) {
@@ -2012,14 +2136,47 @@ class ChatRepositoryImpl(
 
             "TYPING" -> {
                 processedInviteMsgIds.remove(packet.msgId)
+                if (packet.isTyping) {
+                    markPeerLiveReachable(room)
+                }
                 userRepository.setTypingStatus(room.peerUserId, packet.isTyping)
             }
 
             "RECEIPT" -> {
                 val status = runCatching { MessageStatus.valueOf(packet.receiptStatus) }.getOrNull() ?: return
+                if (status == MessageStatus.READ) {
+                    markPeerLiveReachable(room)
+                }
                 if (packet.receiptTargetMsgId.isNotBlank()) {
                     updateMessageStatus(packet.receiptTargetMsgId, status)
                 }
+            }
+
+            "PEER_ONLINE" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                markPeerLiveReachable(room)
+                if (com.vaultchat.app.core.notification.VaultChatNotifier.isAppInForeground) {
+                    sendPresenceAck(room)
+                }
+            }
+
+            "PEER_ONLINE_ACK" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                markPeerLiveReachable(room)
+            }
+
+            "PEER_OFFLINE" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                val now = System.currentTimeMillis()
+                userDao.setTypingStatus(room.peerUserId, false)
+                lastLiveReachableByChatMs.remove(room.chatId)
+                val cleanTs = sanitizeLastSeen(packet.ts, now)
+                if (cleanTs > 0L) {
+                    lastKnownOfflineTsByPeer[room.peerUserId] = cleanTs
+                } else {
+                    lastKnownOfflineTsByPeer.remove(room.peerUserId)
+                }
+                userDao.setPresence(room.peerUserId, false, cleanTs)
             }
 
             "FILE_OFFER" -> {
@@ -3783,5 +3940,11 @@ class ChatRepositoryImpl(
         if (decodedPreviewCache.size > 200) decodedPreviewCache.clear()
         decodedPreviewCache[key] = CachedPreviewDecode(iv.copyOf(), decoded)
         return decoded
+    }
+
+    companion object {
+        private const val PRESENCE_TTL_MS = 12L * 3600_000L
+        private const val LIVE_REACHABLE_FRESH_MS = 8_000L
+        private const val REACHABILITY_PROBE_TIMEOUT_MS = 2_500L
     }
 }

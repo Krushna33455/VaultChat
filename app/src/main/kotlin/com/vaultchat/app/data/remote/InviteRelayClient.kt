@@ -34,7 +34,9 @@ import java.util.concurrent.atomic.AtomicInteger
 data class RelayIncomingFrame(
     val topic: String,
     val opaquePayload: String,
-    val serverTimeSec: Long
+    val serverTimeSec: Long,
+    val isRetained: Boolean = false,
+    val isPresence: Boolean = false
 )
 
 /**
@@ -42,9 +44,9 @@ data class RelayIncomingFrame(
  *
  * - Single persistent 2-way TLS WebSocket for ALL topics (send + receive instantly with zero HTTP POSTs).
  * - Zero credit card, zero server setup, zero 250/day ntfy.sh IP cap.
- * - Uses QoS 0 + RETAIN=0 so the broker forwards strictly to currently online peers and stores NOTHING.
- * - Carries strictly tiny AES-256-GCM encrypted connection-status & WebRTC signaling packets
- *   (zero messages and zero files ever touch the broker).
+ * - Uses QoS 0 + RETAIN=0 for all signaling/status packets so the broker stores nothing.
+ * - Optional RETAIN=1 is used strictly on per-sender encrypted presence sub-topics (`<topic>/p/<senderId>`)
+ *   holding only the opaque AES-256-GCM encrypted last-seen timestamp (zero messages, files, or media).
  * - Automatic failover across verified public WSS brokers (EMQX -> HiveMQ).
  */
 class InviteRelayClient(
@@ -94,6 +96,7 @@ class InviteRelayClient(
     val topicConnected: SharedFlow<String> = _topicConnected.asSharedFlow()
 
     private val desiredTopics = ConcurrentHashMap.newKeySet<String>()
+    private val presenceTopics = ConcurrentHashMap.newKeySet<String>()
     private val packetIdSeq = AtomicInteger(1)
     private val connectLock = Any()
     private val rxLock = Any()
@@ -173,13 +176,17 @@ class InviteRelayClient(
         forceReconnect()
     }
 
-    fun ensureSubscribed(topic: String) {
+    fun ensureSubscribed(topic: String, subscribePresence: Boolean = true) {
         if (topic.isBlank()) return
         val isNew = desiredTopics.add(topic)
+        val isNewPresence = if (subscribePresence) presenceTopics.add(topic) else false
         if (isMqttConnected) {
             if (isNew) {
                 sendSubscribe(activeSocket, topic)
                 _topicConnected.tryEmit(topic)
+            }
+            if (isNewPresence) {
+                sendSubscribe(activeSocket, "$topic/p/+")
             }
         } else {
             ensureSocketConnected()
@@ -188,16 +195,23 @@ class InviteRelayClient(
 
     fun unsubscribe(topic: String) {
         desiredTopics.remove(topic)
+        val hadPresence = presenceTopics.remove(topic)
         if (isMqttConnected) {
             sendUnsubscribe(activeSocket, topic)
+            if (hadPresence) {
+                sendUnsubscribe(activeSocket, "$topic/p/+")
+            }
         }
     }
 
     fun unsubscribeAll() {
         val topics = desiredTopics.toList()
+        val pTopics = presenceTopics.toList()
         desiredTopics.clear()
+        presenceTopics.clear()
         if (isMqttConnected) {
             topics.forEach { sendUnsubscribe(activeSocket, it) }
+            pTopics.forEach { sendUnsubscribe(activeSocket, "$it/p/+") }
         }
         closeActiveSocket()
     }
@@ -209,7 +223,7 @@ class InviteRelayClient(
         }
     }
 
-    suspend fun publish(topic: String, opaquePayload: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun publish(topic: String, opaquePayload: String, retain: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         if (topic.isBlank()) return@withContext false
         if (!isMqttConnected) {
             val ok = awaitConnected(timeoutMs = 6_000L)
@@ -220,7 +234,7 @@ class InviteRelayClient(
             }
         }
         val ws = activeSocket ?: return@withContext false
-        val frame = encodeMqttPublish(TOPIC_PREFIX + topic, opaquePayload.toByteArray(Charsets.UTF_8))
+        val frame = encodeMqttPublish(TOPIC_PREFIX + topic, opaquePayload.toByteArray(Charsets.UTF_8), retain = retain)
         val sent = runCatching { ws.send(frame.toByteString()) }.getOrDefault(false)
         if (sent) {
             lastPublishError = null
@@ -434,6 +448,9 @@ class InviteRelayClient(
                         startPingLoop(ws)
                         desiredTopics.forEach { topic ->
                             sendSubscribe(ws, topic)
+                            if (presenceTopics.contains(topic)) {
+                                sendSubscribe(ws, "$topic/p/+")
+                            }
                             _topicConnected.tryEmit(topic)
                         }
                         completeConnectWaiters(true)
@@ -476,14 +493,20 @@ class InviteRelayClient(
             }
         }
 
+        val isRetained = (header and 0x01) != 0
         val message = String(payload, pos, payload.size - pos, Charsets.UTF_8).trim()
         if (message.isEmpty()) return
         val strippedTopic = fullTopic.removePrefix(TOPIC_PREFIX)
+        val presenceIdx = strippedTopic.indexOf("/p/")
+        val isPresence = presenceIdx > 0
+        val routedTopic = if (isPresence) strippedTopic.substring(0, presenceIdx) else strippedTopic
         _incoming.tryEmit(
             RelayIncomingFrame(
-                topic = strippedTopic,
+                topic = routedTopic,
                 opaquePayload = message,
-                serverTimeSec = System.currentTimeMillis() / 1000L
+                serverTimeSec = System.currentTimeMillis() / 1000L,
+                isRetained = isRetained,
+                isPresence = isPresence
             )
         )
     }
@@ -552,13 +575,14 @@ class InviteRelayClient(
         return wrapMqttPacket(0xA2, body)
     }
 
-    private fun encodeMqttPublish(topic: String, payloadBytes: ByteArray): ByteArray {
+    private fun encodeMqttPublish(topic: String, payloadBytes: ByteArray, retain: Boolean = false): ByteArray {
         val body = ByteArrayOutputStream().apply {
             writeUtf8(topic)
             write(payloadBytes)
         }.toByteArray()
-        // 0x30 = PUBLISH, DUP=0, QoS=0, RETAIN=0 (never stored on broker!)
-        return wrapMqttPacket(0x30, body)
+        // 0x30 = PUBLISH QoS=0 RETAIN=0 (ephemeral signaling); 0x31 = RETAIN=1 (encrypted presence timestamp only)
+        val header = if (retain) 0x31 else 0x30
+        return wrapMqttPacket(header, body)
     }
 
     private fun wrapMqttPacket(fixedHeader: Int, body: ByteArray): ByteArray {

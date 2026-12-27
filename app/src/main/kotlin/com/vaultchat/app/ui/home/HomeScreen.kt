@@ -393,7 +393,8 @@ fun HomeScreen(
                                             initials = user.initials,
                                             colorHex = user.avatarColorHex,
                                             size = 42.dp,
-                                            isOnline = user.isOnline
+                                            isOnline = user.isOnline,
+                                            showOnlineDot = false
                                         )
                                         Spacer(modifier = Modifier.width(12.dp))
                                         Column(modifier = Modifier.weight(1f)) {
@@ -930,7 +931,8 @@ private fun ChatListRow(
                 initials = chat.peerUser.initials,
                 colorHex = chat.peerUser.avatarColorHex,
                 size = 52.dp,
-                isOnline = chat.peerUser.isOnline
+                isOnline = chat.peerUser.isOnline,
+                showOnlineDot = false
             )
             Spacer(modifier = Modifier.width(14.dp))
 
@@ -1114,7 +1116,8 @@ private fun ContactPickerSheet(
                         initials = user.initials,
                         colorHex = user.avatarColorHex,
                         size = 44.dp,
-                        isOnline = user.isOnline
+                        isOnline = user.isOnline,
+                        showOnlineDot = false
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {

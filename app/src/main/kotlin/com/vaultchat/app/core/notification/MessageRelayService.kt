@@ -82,7 +82,7 @@ class MessageRelayService : Service() {
             while (isActive) {
                 runCatching {
                     val ownerInbox = container.identitySeedManager.getOrCreateProfile().inboxTopic
-                    container.inviteRelayClient.ensureSubscribed(ownerInbox)
+                    container.inviteRelayClient.ensureSubscribed(ownerInbox, subscribePresence = false)
                     val rooms = container.inviteLinkManager.getAllRooms()
                     rooms.forEach { room ->
                         if (!room.isTerminated && !room.isRemoved) {

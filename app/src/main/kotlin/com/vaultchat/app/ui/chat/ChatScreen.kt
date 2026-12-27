@@ -578,8 +578,7 @@ fun ChatScreen(
                                 text = when {
                                     peer?.isTyping == true -> "is typing..."
                                     peer?.isOnline == true -> "online"
-                                    peer != null && peer.lastSeenAt > 0L ->
-                                        "last seen ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(peer.lastSeenAt))}"
+                                    peer != null -> formatLastSeen(peer.lastSeenAt)
                                     else -> "end-to-end encrypted"
                                 },
                                 fontSize = 12.sp,
@@ -1706,6 +1705,28 @@ private fun isSameDay(a: Long, b: Long): Boolean {
     val c2 = Calendar.getInstance().apply { timeInMillis = b }
     return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
         c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
+}
+
+private fun formatLastSeen(lastSeenAt: Long): String {
+    val now = System.currentTimeMillis()
+    val twelveHoursMs = 12L * 3600_000L
+    if (lastSeenAt <= 0L || now - lastSeenAt > twelveHoursMs) {
+        return "last seen more than 12h ago"
+    }
+    val diffMs = (now - lastSeenAt).coerceAtLeast(0L)
+    if (diffMs < 60_000L) {
+        return "last seen just now"
+    }
+    val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(lastSeenAt))
+    val calNow = Calendar.getInstance().apply { timeInMillis = now }
+    val calThen = Calendar.getInstance().apply { timeInMillis = lastSeenAt }
+    val sameDay = calNow.get(Calendar.YEAR) == calThen.get(Calendar.YEAR) &&
+        calNow.get(Calendar.DAY_OF_YEAR) == calThen.get(Calendar.DAY_OF_YEAR)
+    return if (sameDay) {
+        "last seen today at $timeStr"
+    } else {
+        "last seen yesterday at $timeStr"
+    }
 }
 
 private fun resolveDisplayName(context: android.content.Context, uri: Uri): String? {

@@ -23,7 +23,7 @@ fun AvatarBadge(
     colorHex: Long,
     size: Dp = 48.dp,
     isOnline: Boolean = false,
-    showOnlineDot: Boolean = true,
+    showOnlineDot: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = VaultChatThemeTokens.colors
