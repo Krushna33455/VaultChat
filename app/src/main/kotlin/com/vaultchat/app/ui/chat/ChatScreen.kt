@@ -253,10 +253,26 @@ fun ChatScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            getVoiceRecorder().startRecording()
+            if (getVoiceRecorder().startRecording()) {
+                viewModel.onStartVoiceRecording()
+            } else {
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("Could not start microphone recording")
+                }
+            }
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Microphone permission is required for voice notes")
+            }
         }
-        // Starts timer even if running in emulator without microphone hardware
-        viewModel.onStartVoiceRecording()
+    }
+
+    // Sample live microphone amplitudes so the voice note waveform matches real audio
+    LaunchedEffect(state.isRecordingVoice) {
+        while (state.isRecordingVoice) {
+            voiceRecorderHolder.value?.sampleAmplitude()
+            kotlinx.coroutines.delay(100L)
+        }
     }
 
     val galleryPickerLauncher = rememberLauncherForActivityResult(
@@ -316,8 +332,13 @@ fun ChatScreen(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            getVoiceRecorder().startRecording()
-            viewModel.onStartVoiceRecording()
+            if (getVoiceRecorder().startRecording()) {
+                viewModel.onStartVoiceRecording()
+            } else {
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("Could not start microphone recording")
+                }
+            }
         } else {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -416,6 +437,17 @@ fun ChatScreen(
         topBar = {
             if (isSelectionMode) {
                 val allText = selectedMessages.all { it.type == com.vaultchat.app.domain.model.MessageType.TEXT }
+                val selectedAlbum = remember(selectedMessageIds, timelineItems) {
+                    if (selectedMessageIds.size <= 1) null
+                    else timelineItems.firstOrNull { ti ->
+                        ti is ChatTimelineItem.Album && ti.messages.map { it.id }.toSet() == selectedMessageIds
+                    } as? ChatTimelineItem.Album
+                }
+                val replyTarget = when {
+                    selectedMessages.size == 1 -> selectedMessages.first()
+                    selectedAlbum != null -> selectedAlbum.messages.first()
+                    else -> null
+                }
                 TopAppBar(
                     navigationIcon = {
                         IconButton(onClick = { selectedMessageIds = emptySet() }) {
@@ -435,11 +467,10 @@ fun ChatScreen(
                         )
                     },
                     actions = {
-                        if (selectedMessages.size == 1) {
-                            val single = selectedMessages.first()
+                        if (replyTarget != null) {
                             IconButton(
                                 onClick = {
-                                    viewModel.onReplyToMessage(single)
+                                    viewModel.onReplyToMessage(replyTarget)
                                     selectedMessageIds = emptySet()
                                 }
                             ) {
@@ -449,6 +480,9 @@ fun ChatScreen(
                                     tint = Color.White
                                 )
                             }
+                        }
+                        if (selectedMessages.size == 1) {
+                            val single = selectedMessages.first()
                             IconButton(
                                 onClick = {
                                     viewModel.onInspectMessage(single)
@@ -882,9 +916,25 @@ fun ChatScreen(
                         )
                     }
                 } else {
-                    val activeReplyQuote = remember(state.replyingTo, peer?.shownName) {
-                        state.replyingTo?.let {
-                            com.vaultchat.app.domain.model.ReplyCodec.buildQuote(it, peer?.shownName.orEmpty())
+                    val activeReplyQuote = remember(state.replyingTo, peer?.shownName, timelineItems) {
+                        state.replyingTo?.let { target ->
+                            val base = com.vaultchat.app.domain.model.ReplyCodec.buildQuote(target, peer?.shownName.orEmpty())
+                            val owningAlbum = timelineItems.firstOrNull { ti ->
+                                ti is ChatTimelineItem.Album && ti.messages.any { it.id == target.id }
+                            } as? ChatTimelineItem.Album
+                            if (owningAlbum != null) {
+                                val count = owningAlbum.messages.size
+                                val allPhotos = owningAlbum.messages.all { it.type == com.vaultchat.app.domain.model.MessageType.IMAGE }
+                                val allVideos = owningAlbum.messages.all { it.type == com.vaultchat.app.domain.model.MessageType.VIDEO }
+                                val label = when {
+                                    allPhotos -> "$count photos"
+                                    allVideos -> "$count videos"
+                                    else -> "$count media items"
+                                }
+                                base.copy(snippet = label)
+                            } else {
+                                base
+                            }
                         }
                     }
                     ChatInputBar(
@@ -911,16 +961,10 @@ fun ChatScreen(
                                 recorded.waveformSamples
                             )
                         } else {
-                            // Graceful fallback for emulators lacking physical microphone audio
-                            val duration = state.recordingElapsedMs.coerceAtLeast(2_500L)
-                            val demoWaveform = List(28) { i ->
-                                0.22f + ((i * 19 + 5) % 10) * 0.075f
+                            viewModel.onCancelVoiceRecording()
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar("Recording too short or microphone unavailable")
                             }
-                            viewModel.onSendVoiceNote(
-                                audioBytes = ByteArray(128) { it.toByte() },
-                                durationMs = duration,
-                                waveformSamples = demoWaveform
-                            )
                         }
                     }
                 )

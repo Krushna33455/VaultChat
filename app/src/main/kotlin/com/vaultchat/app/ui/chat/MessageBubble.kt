@@ -293,7 +293,8 @@ fun MessageBubble(
         (message.content.isBlank() || message.content == message.originalFileName)
     val isInlineCard = isPurePhoto ||
         message.type == MessageType.VIDEO ||
-        message.type == MessageType.FILE
+        message.type == MessageType.FILE ||
+        message.type == MessageType.VOICE_NOTE
 
     val dragOffset = remember(message.id) { Animatable(0f) }
     val swipeScope = rememberCoroutineScope()
@@ -969,9 +970,17 @@ fun MessageBubble(
 
                     MessageType.VOICE_NOTE -> {
                         VoiceNoteContent(
+                            mediaPath = message.mediaPath,
                             durationMs = message.mediaDurationMs,
                             waveformSamples = message.waveformSamples,
-                            isOutgoing = message.isOutgoing
+                            isOutgoing = message.isOutgoing,
+                            isLoadingMedia = !message.isOutgoing &&
+                                message.mediaPath == null &&
+                                message.transferId != null &&
+                                message.transferState != FileTransferState.FAILED,
+                            rawMediaLoader = rawMediaLoader,
+                            timeLabel = timeLabel,
+                            status = message.status
                         )
                     }
 
@@ -1053,16 +1062,6 @@ fun MessageBubble(
                     }
 
                     MessageType.SYSTEM -> {}
-                }
-
-                if (message.type == MessageType.VOICE_NOTE) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    MessageMetaRow(
-                        timeLabel = timeLabel,
-                        isOutgoing = message.isOutgoing,
-                        status = message.status,
-                        modifier = Modifier.align(Alignment.End)
-                    )
                 }
             }
         }
