@@ -69,16 +69,18 @@ fun VaultChatNavHost(
     val scope = rememberCoroutineScope()
     val slideProgress = remember { Animatable(0f) }
     var activeChatId by remember { mutableStateOf<String?>(null) }
+    var activeTargetMessageId by remember { mutableStateOf<String?>(null) }
     var isProfileOpen by remember { mutableStateOf(false) }
     var isTransitioning by remember { mutableStateOf(false) }
     val currentChatVmRef = remember { arrayOfNulls<ChatViewModel>(1) }
 
-    fun openChat(chatId: String, animate: Boolean = true) {
+    fun openChat(chatId: String, animate: Boolean = true, targetMessageId: String? = null) {
         if (isTransitioning || activeChatId == chatId) return
         isTransitioning = true
         scope.launch {
             container.chatRepository.prepareChatForOpen(chatId)
             slideProgress.snapTo(0f)
+            activeTargetMessageId = targetMessageId
             activeChatId = chatId
             if (animate) {
                 // Let Compose finish initial compose/measure/layout and let RenderThread upload
@@ -107,12 +109,16 @@ fun VaultChatNavHost(
                 animationSpec = tween(SLIDE_EXIT_MS, easing = SmoothSlideEasing)
             )
             currentChatVmRef[0] = null
+            activeTargetMessageId = null
             activeChatId = null
             isTransitioning = false
         }
     }
 
     val onOpenChatStable = remember { { chatId: String -> openChat(chatId, animate = true) } }
+    val onOpenChatAtMessageStable = remember {
+        { chatId: String, msgId: String -> openChat(chatId, animate = true, targetMessageId = msgId) }
+    }
     val onOpenProfileStable = remember { { isProfileOpen = true } }
 
     LaunchedEffect(activeChatId) {
@@ -155,7 +161,8 @@ fun VaultChatNavHost(
                 onInviteLinkConsumed = onInviteLinkConsumed,
                 isForeground = activeChatId == null && !isProfileOpen,
                 onOpenProfile = onOpenProfileStable,
-                onOpenChat = onOpenChatStable
+                onOpenChat = onOpenChatStable,
+                onOpenChatAtMessage = onOpenChatAtMessageStable
             )
             Box(
                 modifier = Modifier
@@ -214,6 +221,8 @@ fun VaultChatNavHost(
                     }
                     ChatScreen(
                         viewModel = chatViewModel,
+                        targetMessageId = activeTargetMessageId,
+                        onTargetMessageConsumed = { activeTargetMessageId = null },
                         onNavigateBack = { closeChat() }
                     )
                 }

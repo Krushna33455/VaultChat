@@ -23,6 +23,12 @@ interface ChatRepository {
         mimeType: String,
         caption: String
     ): Message
+    suspend fun sendImagesBatch(
+        chatId: String,
+        images: List<Pair<ByteArray, String>>
+    ): List<Message> {
+        return images.map { (bytes, mime) -> sendImageMessage(chatId, bytes, mime, "") }
+    }
     suspend fun sendVoiceNoteMessage(
         chatId: String,
         audioBytes: ByteArray,
@@ -51,6 +57,12 @@ interface ChatRepository {
     suspend fun deleteLocalFileOnly(messageId: String)
     suspend fun deleteMessageForMe(messageId: String)
     suspend fun deleteMessageForEveryone(messageId: String)
+    suspend fun deleteMessagesForMe(messageIds: List<String>) {
+        messageIds.forEach { deleteMessageForMe(it) }
+    }
+    suspend fun deleteMessagesForEveryone(messageIds: List<String>) {
+        messageIds.forEach { deleteMessageForEveryone(it) }
+    }
     suspend fun requestResendFile(chatId: String, transferId: String)
     suspend fun resendMessage(messageId: String): Message? = null
 

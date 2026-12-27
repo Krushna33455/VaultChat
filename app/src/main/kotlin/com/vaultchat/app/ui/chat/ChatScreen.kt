@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Videocam
@@ -119,22 +120,40 @@ import java.util.Locale
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
+    targetMessageId: String? = null,
+    onTargetMessageConsumed: () -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val availableChats by viewModel.availableChats.collectAsStateWithLifecycle()
+    val timelineItems = remember(state.messages) { groupTimelineItems(state.messages) }
     val colors = VaultChatThemeTokens.colors
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = if (state.messages.isNotEmpty()) state.messages.lastIndex + 1 else 0
+        initialFirstVisibleItemIndex = if (timelineItems.isNotEmpty()) timelineItems.lastIndex + 1 else 0
     )
-    var hasScrolledInitially by remember { mutableStateOf(state.messages.isNotEmpty()) }
+    var hasScrolledInitially by remember { mutableStateOf(timelineItems.isNotEmpty()) }
+    var highlightedMessageId by remember { mutableStateOf<String?>(null) }
+    var lastAutoScrolledMessageId by remember {
+        mutableStateOf(
+            timelineItems.lastOrNull()?.let { ti ->
+                when (ti) {
+                    is ChatTimelineItem.Single -> ti.message.id
+                    is ChatTimelineItem.Album -> ti.messages.last().id
+                }
+            }
+        )
+    }
+    var hasPendingTarget by remember(targetMessageId) { mutableStateOf(targetMessageId != null) }
     val snackbarHostState = remember { SnackbarHostState() }
     var menuExpanded by remember { mutableStateOf(false) }
     var longPressedMessage by remember { mutableStateOf<Message?>(null) }
     var selectedMessageIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showMultiDeleteDialog by remember { mutableStateOf(false) }
+    var showForwardSheet by remember { mutableStateOf(false) }
+    var activeAlbumAnchorId by remember { mutableStateOf<String?>(null) }
     var showGroupManage by remember { mutableStateOf(false) }
 
     val selectedMessages = remember(state.messages, selectedMessageIds) {
@@ -162,6 +181,7 @@ fun ChatScreen(
         }
     }
     var showDisappearingSheet by remember { mutableStateOf(false) }
+    var showChatCamera by remember { mutableStateOf(false) }
     var activeVideoPlayback by remember { mutableStateOf<Pair<java.io.File, String>?>(null) }
     var roomRefreshKey by remember { mutableIntStateOf(0) }
     val activeRoom = remember(state.messages.size, roomRefreshKey) { viewModel.getInviteRoom() }
@@ -187,57 +207,51 @@ fun ChatScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            }.getOrNull()?.let { bytes ->
-                val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+            coroutineScope.launch {
+                val (bytes, mime) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    encodeMediaItemForSend(context, uri, hd = false)
+                } ?: return@launch
                 viewModel.onSendImage(bytes, mime, caption = "")
             }
         }
     }
 
     val videoPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val mime = context.contentResolver.getType(uri) ?: "video/mp4"
-            val name = resolveDisplayName(context, uri) ?: "video_${System.currentTimeMillis()}.mp4"
-            viewModel.onSendVideo(
-                inputStreamProvider = { context.contentResolver.openInputStream(uri) },
-                fileName = name,
-                mimeType = mime
-            )
+        ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+                val name = resolveDisplayName(context, uri) ?: "video_${System.currentTimeMillis()}.mp4"
+                viewModel.onSendVideo(
+                    inputStreamProvider = { context.contentResolver.openInputStream(uri) },
+                    fileName = name,
+                    mimeType = mime
+                )
+            }
         }
     }
 
     val documentPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-            val name = resolveDisplayName(context, uri) ?: "file_${System.currentTimeMillis()}"
-            viewModel.onSendFile(
-                inputStreamProvider = { context.contentResolver.openInputStream(uri) },
-                fileName = name,
-                mimeType = mime
-            )
-        }
-    }
-
-    val cameraPreviewLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.TakePicturePreview()
-    ) { bitmap ->
-        if (bitmap != null) {
-            val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-            viewModel.onSendImage(out.toByteArray(), "image/jpeg", caption = "")
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                val name = resolveDisplayName(context, uri) ?: "file_${System.currentTimeMillis()}"
+                viewModel.onSendFile(
+                    inputStreamProvider = { context.contentResolver.openInputStream(uri) },
+                    fileName = name,
+                    mimeType = mime
+                )
+            }
         }
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) cameraPreviewLauncher.launch(null)
+        if (granted) showChatCamera = true
     }
 
     fun startVoiceNoteFlow() {
@@ -259,7 +273,7 @@ fun ChatScreen(
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            cameraPreviewLauncher.launch(null)
+            showChatCamera = true
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -271,13 +285,57 @@ fun ChatScreen(
             viewModel.onMarkReadIfVisible()
         }
     }
-    LaunchedEffect(state.messages.size, state.chat?.peerUser?.isTyping) {
-        if (state.messages.isNotEmpty()) {
-            if (!hasScrolledInitially) {
-                listState.scrollToItem(state.messages.lastIndex)
+    // Auto-clear search jump highlight in its own effect so consuming targetMessageId doesn't cancel the timer
+    LaunchedEffect(highlightedMessageId) {
+        val active = highlightedMessageId ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(1600L)
+        if (highlightedMessageId == active) {
+            highlightedMessageId = null
+        }
+    }
+
+    // Jump directly to a matched message/file opened from global Search and flash a highlight
+    LaunchedEffect(targetMessageId, timelineItems) {
+        val targetId = targetMessageId ?: return@LaunchedEffect
+        val targetIdx = timelineItems.indexOfFirst { ti ->
+            when (ti) {
+                is ChatTimelineItem.Single -> ti.message.id == targetId
+                is ChatTimelineItem.Album -> ti.messages.any { it.id == targetId }
+            }
+        }
+        if (targetIdx >= 0) {
+            hasScrolledInitially = true
+            hasPendingTarget = false
+            lastAutoScrolledMessageId = timelineItems.lastOrNull()?.let { ti ->
+                when (ti) {
+                    is ChatTimelineItem.Single -> ti.message.id
+                    is ChatTimelineItem.Album -> ti.messages.last().id
+                }
+            }
+            listState.scrollToItem(index = targetIdx + 1)
+            highlightedMessageId = targetId
+            onTargetMessageConsumed()
+        }
+    }
+
+    LaunchedEffect(timelineItems.size, state.chat?.peerUser?.isTyping) {
+        if (timelineItems.isNotEmpty()) {
+            val currentLastId = timelineItems.lastOrNull()?.let { ti ->
+                when (ti) {
+                    is ChatTimelineItem.Single -> ti.message.id
+                    is ChatTimelineItem.Album -> ti.messages.last().id
+                }
+            }
+            if (hasPendingTarget || targetMessageId != null) {
+                // Keep list free to jump to the requested search result once loaded
+                lastAutoScrolledMessageId = currentLastId
+            } else if (!hasScrolledInitially) {
+                listState.scrollToItem(timelineItems.lastIndex + 1)
                 hasScrolledInitially = true
-            } else {
-                listState.animateScrollToItem(state.messages.lastIndex)
+                lastAutoScrolledMessageId = currentLastId
+            } else if (currentLastId != lastAutoScrolledMessageId || state.chat?.peerUser?.isTyping == true) {
+                listState.animateScrollToItem(timelineItems.lastIndex + 1)
+                lastAutoScrolledMessageId = currentLastId
             }
             viewModel.onMarkReadIfVisible()
         }
@@ -357,6 +415,13 @@ fun ChatScreen(
                                     tint = Color.White
                                 )
                             }
+                        }
+                        IconButton(onClick = { showForwardSheet = true }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Forward,
+                                contentDescription = "Forward selected",
+                                tint = Color.White
+                            )
                         }
                         IconButton(onClick = { showMultiDeleteDialog = true }) {
                             Icon(
@@ -599,71 +664,128 @@ fun ChatScreen(
                     }
 
                     itemsIndexed(
-                        items = state.messages,
-                        key = { _, msg -> msg.id },
-                        contentType = { _, msg -> if (msg.isDeleted) "deleted" else msg.type.name }
-                    ) { index, message ->
-                        val showDateHeader = index == 0 ||
-                            !isSameDay(state.messages[index - 1].timestamp, message.timestamp)
-                        if (showDateHeader) {
-                            DateSeparatorPill(timestampMs = message.timestamp)
+                        items = timelineItems,
+                        key = { _, item ->
+                            when (item) {
+                                is ChatTimelineItem.Single -> item.message.id
+                                is ChatTimelineItem.Album -> "album_${item.messages.first().id}"
+                            }
+                        },
+                        contentType = { _, item ->
+                            when (item) {
+                                is ChatTimelineItem.Single -> if (item.message.isDeleted) "deleted" else item.message.type.name
+                                is ChatTimelineItem.Album -> "album"
+                            }
                         }
-                        MessageBubble(
-                            message = message,
-                            thumbnailProvider = { path -> viewModel.getCachedThumbnail(path) },
-                            thumbnailLoader = { path -> viewModel.loadOrDecodeThumbnail(path) },
-                            videoThumbnailLoader = { path -> viewModel.loadOrExtractVideoThumbnail(context.cacheDir, path) },
-                            onImageClick = { path -> viewModel.onOpenFullscreenImage(path) },
-                            onOpenMediaClick = { targetMsg ->
-                                val path = targetMsg.mediaPath ?: return@MessageBubble
-                                coroutineScope.launch {
-                                    val exported = viewModel.exportDecryptedToTempFile(
-                                        cacheDir = context.cacheDir,
-                                        mediaFileName = path,
-                                        displayName = targetMsg.originalFileName
-                                    ) ?: return@launch
-                                    if (targetMsg.type == com.vaultchat.app.domain.model.MessageType.VIDEO &&
-                                        isSupportedVideoFormat(targetMsg.originalFileName ?: path, targetMsg.mediaMimeType)
-                                    ) {
-                                        activeVideoPlayback = exported to (targetMsg.originalFileName?.ifBlank { null } ?: "Video")
-                                    } else {
-                                        runCatching {
-                                            val uri = FileProvider.getUriForFile(
-                                                context,
-                                                "${context.packageName}.fileprovider",
-                                                exported
-                                            )
-                                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                                setDataAndType(uri, targetMsg.mediaMimeType ?: "*/*")
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            context.startActivity(Intent.createChooser(intent, "Open encrypted file"))
+                    ) { index, item ->
+                        val itemTimestamp = when (item) {
+                            is ChatTimelineItem.Single -> item.message.timestamp
+                            is ChatTimelineItem.Album -> item.messages.first().timestamp
+                        }
+                        val prevTimestamp = if (index > 0) {
+                            when (val prev = timelineItems[index - 1]) {
+                                is ChatTimelineItem.Single -> prev.message.timestamp
+                                is ChatTimelineItem.Album -> prev.messages.first().timestamp
+                            }
+                        } else 0L
+                        val showDateHeader = index == 0 || !isSameDay(prevTimestamp, itemTimestamp)
+                        if (showDateHeader) {
+                            DateSeparatorPill(timestampMs = itemTimestamp)
+                        }
+
+                        when (item) {
+                            is ChatTimelineItem.Album -> {
+                                val albumIds = remember(item.messages) { item.messages.map { it.id }.toSet() }
+                                val albumSelected = albumIds.all { it in selectedMessageIds } || highlightedMessageId in albumIds
+                                MediaAlbumBubble(
+                                    messages = item.messages,
+                                    thumbnailProvider = { path -> viewModel.getCachedThumbnail(path) },
+                                    thumbnailLoader = { path -> viewModel.loadOrDecodeThumbnail(path) },
+                                    videoThumbnailLoader = { path -> viewModel.loadOrExtractVideoThumbnail(context.cacheDir, path) },
+                                    isSelected = albumSelected,
+                                    isSelectionMode = isSelectionMode,
+                                    onAlbumClick = { activeAlbumAnchorId = item.messages.first().id },
+                                    onAlbumLongClick = {
+                                        selectedMessageIds = if (albumSelected) {
+                                            selectedMessageIds - albumIds
+                                        } else {
+                                            selectedMessageIds + albumIds
                                         }
                                     }
-                                }
-                            },
-                            onReceiveOrResumeClick = { tid -> viewModel.onReceiveOrResumeFile(tid) },
-                            onRequestResendClick = { tid -> viewModel.onRequestResendFile(tid) },
-                            onResendClick = { targetMsg ->
-                                if (isSelectionMode) toggleMessageSelection(targetMsg)
-                                else viewModel.onResendMessage(targetMsg)
-                            },
-                            onBubbleClick = {
-                                if (isSelectionMode) toggleMessageSelection(message)
-                            },
-                            onBubbleLongClick = { toggleMessageSelection(message) },
-                            isSelected = message.id in selectedMessageIds,
-                            isSelectionMode = isSelectionMode,
-                            onSwipeReply = { targetMsg -> viewModel.onReplyToMessage(targetMsg) },
-                            onQuoteClick = { quotedId ->
-                                val targetIdx = state.messages.indexOfFirst { it.id == quotedId }
-                                if (targetIdx >= 0) {
-                                    coroutineScope.launch {
-                                        listState.animateScrollToItem(targetIdx + 1)
-                                    }
-                                }
+                                )
                             }
-                        )
+
+                            is ChatTimelineItem.Single -> {
+                                val message = item.message
+                                MessageBubble(
+                                    message = message,
+                                    thumbnailProvider = { path -> viewModel.getCachedThumbnail(path) },
+                                    thumbnailLoader = { path -> viewModel.loadOrDecodeThumbnail(path) },
+                                    videoThumbnailLoader = { path -> viewModel.loadOrExtractVideoThumbnail(context.cacheDir, path) },
+                                    rawMediaLoader = { path ->
+                                        viewModel.awaitTransitionSettled()
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            viewModel.loadDecryptedMedia(path)
+                                        }
+                                    },
+                                    onImageClick = { path -> viewModel.onOpenFullscreenImage(path) },
+                                    onOpenMediaClick = { targetMsg ->
+                                        val path = targetMsg.mediaPath ?: return@MessageBubble
+                                        coroutineScope.launch {
+                                            val exported = viewModel.exportDecryptedToTempFile(
+                                                cacheDir = context.cacheDir,
+                                                mediaFileName = path,
+                                                displayName = targetMsg.originalFileName
+                                            ) ?: return@launch
+                                            if (targetMsg.type == com.vaultchat.app.domain.model.MessageType.VIDEO &&
+                                                isSupportedVideoFormat(targetMsg.originalFileName ?: path, targetMsg.mediaMimeType)
+                                            ) {
+                                                activeVideoPlayback = exported to (targetMsg.originalFileName?.ifBlank { null } ?: "Video")
+                                            } else {
+                                                runCatching {
+                                                    val uri = FileProvider.getUriForFile(
+                                                        context,
+                                                        "${context.packageName}.fileprovider",
+                                                        exported
+                                                    )
+                                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                        setDataAndType(uri, targetMsg.mediaMimeType ?: "*/*")
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    context.startActivity(Intent.createChooser(intent, "Open encrypted file"))
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onReceiveOrResumeClick = { tid -> viewModel.onReceiveOrResumeFile(tid) },
+                                    onRequestResendClick = { tid -> viewModel.onRequestResendFile(tid) },
+                                    onResendClick = { targetMsg ->
+                                        if (isSelectionMode) toggleMessageSelection(targetMsg)
+                                        else viewModel.onResendMessage(targetMsg)
+                                    },
+                                    onBubbleClick = {
+                                        if (isSelectionMode) toggleMessageSelection(message)
+                                    },
+                                    onBubbleLongClick = { toggleMessageSelection(message) },
+                                    isSelected = message.id in selectedMessageIds || message.id == highlightedMessageId,
+                                    isSelectionMode = isSelectionMode,
+                                    onSwipeReply = { targetMsg -> viewModel.onReplyToMessage(targetMsg) },
+                                    onQuoteClick = { quotedId ->
+                                        val targetIdx = timelineItems.indexOfFirst { ti ->
+                                            when (ti) {
+                                                is ChatTimelineItem.Single -> ti.message.id == quotedId
+                                                is ChatTimelineItem.Album -> ti.messages.any { it.id == quotedId }
+                                            }
+                                        }
+                                        if (targetIdx >= 0) {
+                                            coroutineScope.launch {
+                                                listState.animateScrollToItem(targetIdx + 1)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
                     }
 
                     if (peer?.isTyping == true) {
@@ -783,71 +905,195 @@ fun ChatScreen(
     if (showMultiDeleteDialog && selectedMessages.isNotEmpty()) {
         val count = selectedMessages.size
         val canDeleteForEveryone = selectedMessages.all { it.isOutgoing && !it.isDeleted }
-        AlertDialog(
-            onDismissRequest = { showMultiDeleteDialog = false },
-            containerColor = colors.receivedBubble,
-            title = {
-                Text(
-                    text = if (count == 1) "Delete message?" else "Delete $count messages?",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
-                )
-            },
-            text = {
+        Dialog(onDismissRequest = { showMultiDeleteDialog = false }) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = colors.receivedBubble,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            ) {
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    modifier = Modifier.padding(start = 20.dp, end = 12.dp, top = 16.dp, bottom = 8.dp)
                 ) {
+                    Text(
+                        text = if (count == 1) "Delete message?" else "Delete $count messages?",
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textPrimary,
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
                     if (canDeleteForEveryone) {
-                        TextButton(
-                            onClick = {
-                                val targets = selectedMessages
-                                showMultiDeleteDialog = false
-                                selectedMessageIds = emptySet()
-                                viewModel.onDeleteMessagesForEveryone(targets)
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val targets = selectedMessages
+                                    showMultiDeleteDialog = false
+                                    selectedMessageIds = emptySet()
+                                    viewModel.onDeleteMessagesForEveryone(targets)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.CenterEnd
                         ) {
                             Text(
                                 text = "Delete for everyone",
-                                color = Color(0xFFD93025),
-                                modifier = Modifier.fillMaxWidth(),
-                                textAlign = TextAlign.End
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.accentGreen
                             )
                         }
                     }
-                    TextButton(
-                        onClick = {
-                            val targets = selectedMessages
-                            showMultiDeleteDialog = false
-                            selectedMessageIds = emptySet()
-                            viewModel.onDeleteMessagesForMe(targets)
-                        },
-                        modifier = Modifier.fillMaxWidth()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val targets = selectedMessages
+                                showMultiDeleteDialog = false
+                                selectedMessageIds = emptySet()
+                                viewModel.onDeleteMessagesForMe(targets)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.CenterEnd
                     ) {
                         Text(
                             text = "Delete for me",
-                            color = Color(0xFFD93025),
-                            modifier = Modifier.fillMaxWidth(),
-                            textAlign = TextAlign.End
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.accentGreen
                         )
                     }
-                    TextButton(
-                        onClick = { showMultiDeleteDialog = false },
-                        modifier = Modifier.fillMaxWidth()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showMultiDeleteDialog = false }
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.CenterEnd
                     ) {
                         Text(
                             text = "Cancel",
-                            color = colors.textSecondary,
-                            modifier = Modifier.fillMaxWidth(),
-                            textAlign = TextAlign.End
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.accentGreen
                         )
                     }
                 }
-            },
-            confirmButton = {}
-        )
+            }
+        }
+    }
+
+    if (showForwardSheet && selectedMessages.isNotEmpty()) {
+        ModalBottomSheet(onDismissRequest = { showForwardSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                Text(
+                    text = if (selectedMessages.size == 1) "Forward to..." else "Forward ${selectedMessages.size} items to...",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                if (availableChats.isEmpty()) {
+                    Text(
+                        text = "No contacts or groups available.",
+                        fontSize = 13.5.sp,
+                        color = colors.textSecondary,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 16.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        items(availableChats.size, key = { availableChats[it].id }) { idx ->
+                            val targetChat = availableChats[idx]
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val targets = selectedMessages
+                                        showForwardSheet = false
+                                        selectedMessageIds = emptySet()
+                                        viewModel.onForwardMessages(targetChat.id, context.cacheDir, targets)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AvatarBadge(
+                                    initials = targetChat.peerUser.initials,
+                                    colorHex = targetChat.peerUser.avatarColorHex,
+                                    size = 42.dp,
+                                    isOnline = targetChat.peerUser.isOnline,
+                                    showOnlineDot = false
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = targetChat.peerUser.shownName,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (targetChat.peerUser.username.isNotBlank()) {
+                                        Text(
+                                            text = "@${targetChat.peerUser.username}",
+                                            fontSize = 12.sp,
+                                            color = colors.textSecondary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Forward,
+                                    contentDescription = "Send",
+                                    tint = colors.accentGreen,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    activeAlbumAnchorId?.let { anchorId ->
+        val albumMsgs = remember(timelineItems, anchorId) {
+            timelineItems.filterIsInstance<ChatTimelineItem.Album>()
+                .firstOrNull { it.messages.any { m -> m.id == anchorId } }
+                ?.messages
+        }
+        if (albumMsgs != null) {
+            val albumTitle = if (albumMsgs.first().isOutgoing) "You" else (peer?.shownName ?: "Media")
+            MediaAlbumViewerDialog(
+                messages = albumMsgs,
+                title = albumTitle,
+                thumbnailProvider = { path -> viewModel.getCachedThumbnail(path) },
+                thumbnailLoader = { path -> viewModel.loadOrDecodeThumbnail(path) },
+                videoThumbnailLoader = { path -> viewModel.loadOrExtractVideoThumbnail(context.cacheDir, path) },
+                loadFullImageBytes = { path ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        viewModel.loadDecryptedMedia(path)
+                    }
+                },
+                exportDecryptedVideo = { cacheDir, path, name ->
+                    viewModel.exportDecryptedToTempFile(cacheDir, path, name)
+                },
+                onReceiveOrResumeClick = { tid -> viewModel.onReceiveOrResumeFile(tid) },
+                onRequestResendClick = { tid -> viewModel.onRequestResendFile(tid) },
+                onResendMessage = { msg -> viewModel.onResendMessage(msg) },
+                onDismiss = { activeAlbumAnchorId = null }
+            )
+        } else {
+            activeAlbumAnchorId = null
+        }
     }
 
     longPressedMessage?.let { targetMsg ->
@@ -891,6 +1137,13 @@ fun ChatScreen(
             videoFile = videoFile,
             title = videoTitle,
             onDismiss = { activeVideoPlayback = null }
+        )
+    }
+
+    if (showChatCamera) {
+        ChatCameraDialog(
+            onSendImages = { images -> viewModel.onSendImages(images) },
+            onDismiss = { showChatCamera = false }
         )
     }
 
@@ -1086,14 +1339,11 @@ private fun ZoomableFullscreenPhotoDialog(
                 },
             contentAlignment = Alignment.Center
         ) {
-            val bitmap = remember(bytes) {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = "Fullscreen decrypted photo",
-                    contentScale = ContentScale.Fit,
+            val isGif = remember(bytes) { isAnimatedImageBytes(bytes) }
+            if (isGif) {
+                AnimatedGifImage(
+                    bytes = bytes,
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER,
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
@@ -1103,6 +1353,25 @@ private fun ZoomableFullscreenPhotoDialog(
                             translationY = offset.y
                         }
                 )
+            } else {
+                val bitmap = remember(bytes) {
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = "Fullscreen decrypted photo",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offset.x
+                                translationY = offset.y
+                            }
+                    )
+                }
             }
             IconButton(
                 onClick = onDismiss,

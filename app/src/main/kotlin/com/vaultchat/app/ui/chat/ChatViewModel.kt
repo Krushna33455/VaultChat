@@ -158,7 +158,7 @@ class ChatViewModel(
         if (didPostTransitionWork) return
         didPostTransitionWork = true
         isTransitionSettled.value = true
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             chatRepository.ensureInitialized()
             chatRepository.purgeExpiredMessagesAndRooms()
             markChatReadUseCase(chatId)
@@ -238,6 +238,19 @@ class ChatViewModel(
                 }
             }.onFailure {
                 snackbarMessage.value = "User offline. Unable to send image."
+            }
+        }
+    }
+
+    fun onSendImages(images: List<Pair<ByteArray, String>>) {
+        if (images.isEmpty()) return
+        isAttachmentSheetVisible.value = false
+        val batch = images.take(MAX_CAMERA_MULTI_SELECT)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                chatRepository.sendImagesBatch(chatId, batch)
+            }.onFailure {
+                snackbarMessage.value = it.message ?: "Unable to send photos."
             }
         }
     }
@@ -378,20 +391,118 @@ class ChatViewModel(
 
     fun onDeleteMessagesForMe(messages: List<Message>) {
         if (messages.isEmpty()) return
-        viewModelScope.launch {
+        val ids = messages.map { it.id }
+        viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                messages.forEach { chatRepository.deleteMessageForMe(it.id) }
+                chatRepository.deleteMessagesForMe(ids)
             }.onFailure {
                 snackbarMessage.value = "Delete failed: ${it.message}"
             }
         }
     }
 
-    fun onDeleteMessagesForEveryone(messages: List<Message>) {
+    val availableChats: StateFlow<List<com.vaultchat.app.domain.model.Chat>> =
+        chatRepository.observeChats().stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList()
+        )
+
+    fun onForwardMessages(targetChatId: String, cacheDir: File, messages: List<Message>) {
         if (messages.isEmpty()) return
         viewModelScope.launch {
+            var forwarded = 0
+            var failed = 0
+            for (msg in messages) {
+                if (msg.isDeleted || msg.isSystemMessage) continue
+                val ok = runCatching {
+                    when (msg.type) {
+                        com.vaultchat.app.domain.model.MessageType.TEXT -> {
+                            val cleanText = com.vaultchat.app.domain.model.ReplyCodec.stripHeader(msg.content)
+                            if (cleanText.isBlank()) false
+                            else {
+                                sendMessageUseCase.sendText(targetChatId, cleanText)
+                                true
+                            }
+                        }
+                        com.vaultchat.app.domain.model.MessageType.IMAGE -> {
+                            val path = msg.mediaPath ?: return@runCatching false
+                            val bytes = withContext(Dispatchers.IO) { mediaStore.readDecryptedMedia(path) }
+                                ?: return@runCatching false
+                            sendMessageUseCase.sendImage(
+                                chatId = targetChatId,
+                                imageBytes = bytes,
+                                mimeType = msg.mediaMimeType ?: "image/jpeg",
+                                caption = ""
+                            )
+                            true
+                        }
+                        com.vaultchat.app.domain.model.MessageType.VIDEO -> {
+                            val path = msg.mediaPath ?: return@runCatching false
+                            val tempFile = exportDecryptedToTempFile(cacheDir, path, msg.originalFileName)
+                                ?: return@runCatching false
+                            try {
+                                sendMessageUseCase.sendVideo(
+                                    chatId = targetChatId,
+                                    inputStreamProvider = { tempFile.inputStream() },
+                                    fileName = msg.originalFileName?.ifBlank { null } ?: "video.mp4",
+                                    mimeType = msg.mediaMimeType ?: "video/mp4",
+                                    durationMs = msg.mediaDurationMs,
+                                    caption = ""
+                                )
+                                true
+                            } finally {
+                                runCatching { tempFile.delete() }
+                            }
+                        }
+                        com.vaultchat.app.domain.model.MessageType.FILE -> {
+                            val path = msg.mediaPath ?: return@runCatching false
+                            val tempFile = exportDecryptedToTempFile(cacheDir, path, msg.originalFileName)
+                                ?: return@runCatching false
+                            try {
+                                sendMessageUseCase.sendFile(
+                                    chatId = targetChatId,
+                                    inputStreamProvider = { tempFile.inputStream() },
+                                    fileName = msg.originalFileName?.ifBlank { null } ?: "file",
+                                    mimeType = msg.mediaMimeType ?: "application/octet-stream",
+                                    caption = ""
+                                )
+                                true
+                            } finally {
+                                runCatching { tempFile.delete() }
+                            }
+                        }
+                        com.vaultchat.app.domain.model.MessageType.VOICE_NOTE -> {
+                            val path = msg.mediaPath ?: return@runCatching false
+                            val bytes = withContext(Dispatchers.IO) { mediaStore.readDecryptedMedia(path) }
+                                ?: return@runCatching false
+                            sendMessageUseCase.sendVoiceNote(
+                                chatId = targetChatId,
+                                audioBytes = bytes,
+                                durationMs = msg.mediaDurationMs,
+                                waveformSamples = msg.waveformSamples
+                            )
+                            true
+                        }
+                        com.vaultchat.app.domain.model.MessageType.SYSTEM -> false
+                    }
+                }.getOrDefault(false)
+                if (ok) forwarded++ else failed++
+            }
+            snackbarMessage.value = when {
+                forwarded > 0 && failed == 0 -> if (forwarded == 1) "Forwarded" else "Forwarded $forwarded items"
+                forwarded > 0 -> "Forwarded $forwarded item(s), $failed unavailable"
+                else -> "Unable to forward selected item(s)"
+            }
+        }
+    }
+
+    fun onDeleteMessagesForEveryone(messages: List<Message>) {
+        if (messages.isEmpty()) return
+        val ids = messages.map { it.id }
+        viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                messages.forEach { chatRepository.deleteMessageForEveryone(it.id) }
+                chatRepository.deleteMessagesForEveryone(ids)
             }.onFailure {
                 snackbarMessage.value = "Delete for everyone failed: ${it.message}"
             }
@@ -570,14 +681,17 @@ class ChatViewModel(
     suspend fun loadOrDecodeThumbnail(fileName: String?): android.graphics.Bitmap? {
         if (fileName == null) return null
         chatRepository.getCachedThumbnail(fileName)?.let { return it }
+        // Don't compete with the 280ms slide animation for CPU/GPU/IO
+        while (!isTransitionSettled.value) delay(25L)
         return withContext(Dispatchers.IO) {
+            chatRepository.getCachedThumbnail(fileName)?.let { return@withContext it }
             val bytes = chatRepository.getCachedMediaBytes(fileName)
                 ?: mediaStore.readDecryptedMedia(fileName)
                 ?: return@withContext null
             val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             var sample = 1
-            while (bounds.outWidth / sample > 720 || bounds.outHeight / sample > 720) {
+            while (bounds.outWidth / sample > 280 || bounds.outHeight / sample > 280) {
                 sample *= 2
             }
             val opts = android.graphics.BitmapFactory.Options().apply {
@@ -593,7 +707,9 @@ class ChatViewModel(
     suspend fun loadOrExtractVideoThumbnail(cacheDir: File, fileName: String?): android.graphics.Bitmap? {
         if (fileName == null) return null
         chatRepository.getCachedThumbnail(fileName)?.let { return it }
+        while (!isTransitionSettled.value) delay(25L)
         return withContext(Dispatchers.IO) {
+            chatRepository.getCachedThumbnail(fileName)?.let { return@withContext it }
             val tempDir = File(cacheDir, "video_thumbs").apply { mkdirs() }
             val ext = fileName.removeSuffix(".enc").substringAfterLast('.', "mp4")
             val tempFile = File(tempDir, "thumb_${fileName.hashCode()}.$ext")
@@ -604,7 +720,7 @@ class ChatViewModel(
                 val raw = retriever.getFrameAtTime(500_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: retriever.getFrameAtTime(0L)
                     ?: return@withContext null
-                val maxDim = 720
+                val maxDim = 320
                 val scaled = if (raw.width > maxDim || raw.height > maxDim) {
                     val ratio = minOf(maxDim.toFloat() / raw.width, maxDim.toFloat() / raw.height)
                     android.graphics.Bitmap.createScaledBitmap(
@@ -625,6 +741,10 @@ class ChatViewModel(
                 runCatching { tempFile.delete() }
             }
         }
+    }
+
+    suspend fun awaitTransitionSettled() {
+        while (!isTransitionSettled.value) delay(25L)
     }
 
     fun loadDecryptedMedia(fileName: String?): ByteArray? {

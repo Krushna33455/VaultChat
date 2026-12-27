@@ -98,7 +98,8 @@ fun HomeScreen(
     onInviteLinkConsumed: () -> Unit = {},
     isForeground: Boolean = true,
     onOpenProfile: () -> Unit = {},
-    onOpenChat: (String) -> Unit
+    onOpenChat: (String) -> Unit,
+    onOpenChatAtMessage: (String, String) -> Unit = { chatId, _ -> onOpenChat(chatId) }
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = VaultChatThemeTokens.colors
@@ -437,7 +438,7 @@ fun HomeScreen(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable { onOpenChat(hit.message.chatId) }
+                                            .clickable { onOpenChatAtMessage(hit.message.chatId, hit.message.id) }
                                             .padding(horizontal = 16.dp, vertical = 10.dp)
                                     ) {
                                         Row(
@@ -477,7 +478,7 @@ fun HomeScreen(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable { onOpenChat(hit.message.chatId) }
+                                            .clickable { onOpenChatAtMessage(hit.message.chatId, hit.message.id) }
                                             .padding(horizontal = 16.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {

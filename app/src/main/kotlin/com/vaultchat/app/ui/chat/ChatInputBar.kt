@@ -1,5 +1,7 @@
 package com.vaultchat.app.ui.chat
 
+import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
@@ -36,6 +39,7 @@ import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
@@ -63,6 +67,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -71,6 +76,30 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vaultchat.app.ui.theme.VaultChatThemeTokens
 import com.vaultchat.app.ui.theme.VaultDangerRed
+
+private const val EMOJI_PREFS_NAME = "vaultchat_emoji_prefs"
+private const val KEY_RECENT_EMOJIS = "recent_emojis"
+private const val EMOJI_DELIMITER = "|"
+private const val MAX_RECENT_EMOJIS = 21
+
+private fun loadRecentEmojis(context: Context): List<String> {
+    val raw = context.getSharedPreferences(EMOJI_PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_RECENT_EMOJIS, null)
+        .orEmpty()
+    if (raw.isBlank()) return emptyList()
+    return raw.split(EMOJI_DELIMITER)
+        .filter { it.isNotBlank() }
+        .distinct()
+        .take(MAX_RECENT_EMOJIS)
+}
+
+private fun saveRecentEmojis(context: Context, emojis: List<String>) {
+    val encoded = emojis.distinct().take(MAX_RECENT_EMOJIS).joinToString(EMOJI_DELIMITER)
+    context.getSharedPreferences(EMOJI_PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_RECENT_EMOJIS, encoded)
+        .apply()
+}
 
 private val EMOJI_CATEGORIES: List<Pair<String, List<String>>> = listOf(
     "😀" to listOf(
@@ -125,11 +154,28 @@ fun ChatInputBar(
     modifier: Modifier = Modifier
 ) {
     val colors = VaultChatThemeTokens.colors
+    val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val inputFocusRequester = remember { FocusRequester() }
     val hasText = inputText.isNotBlank()
     var showEmojiPicker by remember { mutableStateOf(false) }
-    var selectedCategory by remember { mutableIntStateOf(0) }
+    var selectedCategory by remember { mutableIntStateOf(0) } // 0 = Recent + All
+    var recentEmojis by remember { mutableStateOf(loadRecentEmojis(context)) }
+    val allEmojis = remember { EMOJI_CATEGORIES.flatMap { it.second }.distinct() }
+
+    fun onEmojiTapped(emoji: String) {
+        onInputChange(inputText + emoji)
+        val updated = (listOf(emoji) + recentEmojis.filterNot { it == emoji }).take(MAX_RECENT_EMOJIS)
+        if (updated != recentEmojis) {
+            recentEmojis = updated
+            saveRecentEmojis(context, updated)
+        }
+    }
+
+    // Intercept Back while emoji panel is open instead of leaving the chat screen
+    BackHandler(enabled = showEmojiPicker && !isRecording) {
+        showEmojiPicker = false
+    }
 
     // Auto-focus message box & open keyboard whenever user quotes/replies to a message
     LaunchedEffect(replyQuote?.messageId) {
@@ -386,7 +432,7 @@ fun ChatInputBar(
                 color = colors.receivedBubble,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(250.dp)
+                    .height(290.dp)
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -396,18 +442,38 @@ fun ChatInputBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val recentTabSelected = selectedCategory == 0
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (recentTabSelected) colors.chipActive else Color.Transparent)
+                                    .clickable { selectedCategory = 0 }
+                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Schedule,
+                                    contentDescription = "Recent and all emojis",
+                                    tint = if (recentTabSelected) colors.accentGreen else colors.textSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                             EMOJI_CATEGORIES.forEachIndexed { index, (tabEmoji, _) ->
-                                val selected = index == selectedCategory
+                                val tabIndex = index + 1
+                                val selected = tabIndex == selectedCategory
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(if (selected) colors.chipActive else Color.Transparent)
-                                        .clickable { selectedCategory = index }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        .clickable { selectedCategory = tabIndex }
+                                        .padding(horizontal = 9.dp, vertical = 6.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(text = tabEmoji, fontSize = 18.sp)
+                                    Text(text = tabEmoji, fontSize = 19.sp)
                                 }
                             }
                         }
@@ -430,22 +496,77 @@ fun ChatInputBar(
                         }
                     }
 
-                    val emojis = EMOJI_CATEGORIES[selectedCategory].second
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(8),
+                        columns = GridCells.Fixed(7),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        items(emojis) { emoji ->
-                            Text(
-                                text = emoji,
-                                fontSize = 24.sp,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { onInputChange(inputText + emoji) }
-                                    .padding(vertical = 6.dp)
-                            )
+                        if (selectedCategory == 0) {
+                            if (recentEmojis.isNotEmpty()) {
+                                item(
+                                    key = "header_recent",
+                                    span = { GridItemSpan(maxLineSpan) }
+                                ) {
+                                    Text(
+                                        text = "Recently used",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textSecondary,
+                                        modifier = Modifier.padding(start = 8.dp, top = 4.dp, bottom = 4.dp)
+                                    )
+                                }
+                                items(recentEmojis, key = { "rec_$it" }) { emoji ->
+                                    Text(
+                                        text = emoji,
+                                        fontSize = 26.sp,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { onEmojiTapped(emoji) }
+                                            .padding(vertical = 7.dp)
+                                    )
+                                }
+                            }
+                            item(
+                                key = "header_all",
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) {
+                                Text(
+                                    text = "All emojis",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.padding(
+                                        start = 8.dp,
+                                        top = if (recentEmojis.isNotEmpty()) 10.dp else 4.dp,
+                                        bottom = 4.dp
+                                    )
+                                )
+                            }
+                            items(allEmojis, key = { "all_$it" }) { emoji ->
+                                Text(
+                                    text = emoji,
+                                    fontSize = 26.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onEmojiTapped(emoji) }
+                                        .padding(vertical = 7.dp)
+                                )
+                            }
+                        } else {
+                            val emojis = EMOJI_CATEGORIES[selectedCategory - 1].second
+                            items(emojis, key = { "cat_${selectedCategory}_$it" }) { emoji ->
+                                Text(
+                                    text = emoji,
+                                    fontSize = 26.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onEmojiTapped(emoji) }
+                                        .padding(vertical = 7.dp)
+                                )
+                            }
                         }
                     }
                 }

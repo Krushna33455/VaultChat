@@ -1,6 +1,7 @@
 package com.vaultchat.app.ui.chat
 
 import android.graphics.Bitmap
+import android.icu.text.BreakIterator
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,11 +64,17 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vaultchat.app.domain.model.FileTransferState
@@ -92,6 +100,7 @@ fun MessageBubble(
     thumbnailProvider: (String?) -> Bitmap? = { null },
     thumbnailLoader: suspend (String?) -> Bitmap? = { null },
     videoThumbnailLoader: suspend (String?) -> Bitmap? = { null },
+    rawMediaLoader: suspend (String?) -> ByteArray? = { null },
     onImageClick: (String) -> Unit,
     onOpenMediaClick: (Message) -> Unit = {},
     onReceiveOrResumeClick: (String) -> Unit = {},
@@ -315,13 +324,25 @@ fun MessageBubble(
             Column(
                 modifier = Modifier.padding(
                     start = if (isInlineCard) 3.dp else 10.dp,
-                    end = if (isInlineCard) 3.dp else 10.dp,
+                    end = if (isInlineCard) 3.dp else 8.dp,
                     top = if (isInlineCard) 3.dp else 6.dp,
-                    bottom = if (isInlineCard) 3.dp else 5.dp
+                    bottom = if (isInlineCard) 3.dp else 4.dp
                 )
             ) {
                 when (message.type) {
                     MessageType.IMAGE -> {
+                        val mightAnimate = remember(message.mediaMimeType, message.mediaPath) {
+                            isPossiblyAnimatedMedia(message.mediaMimeType, message.mediaPath)
+                        }
+                        val animatedBytes by produceState<ByteArray?>(initialValue = null, message.mediaPath, mightAnimate) {
+                            if (mightAnimate && message.mediaPath != null) {
+                                value = rawMediaLoader(message.mediaPath)
+                            }
+                        }
+                        val isAnimated = remember(animatedBytes, message.mediaMimeType, message.mediaPath) {
+                            isGifMedia(message.mediaMimeType, message.mediaPath) ||
+                                (animatedBytes != null && isAnimatedImageBytes(animatedBytes!!))
+                        }
                         val cachedBmp = remember(message.mediaPath) {
                             thumbnailProvider(message.mediaPath)
                         }
@@ -339,8 +360,9 @@ fun MessageBubble(
                                 1.0f
                             }
                         }
+                        val hasVisual = (isAnimated && animatedBytes != null) || imageBitmap != null
                         val missingFileForReceiver = !message.isOutgoing &&
-                            imageBitmap == null &&
+                            !hasVisual &&
                             message.transferId != null &&
                             (message.isFileDelivered ||
                                 message.transferState == FileTransferState.DELETED_LOCAL ||
@@ -356,7 +378,7 @@ fun MessageBubble(
                                     onClick = {
                                         if (isSelectionMode) {
                                             onBubbleClick()
-                                        } else if (imageBitmap != null && message.mediaPath != null) {
+                                        } else if (hasVisual && message.mediaPath != null) {
                                             onImageClick(message.mediaPath)
                                         } else if (missingFileForReceiver) {
                                             val tid = message.transferId ?: return@combinedClickable
@@ -372,6 +394,14 @@ fun MessageBubble(
                             contentAlignment = Alignment.Center
                         ) {
                             when {
+                                isAnimated && animatedBytes != null -> {
+                                    AnimatedGifImage(
+                                        bytes = animatedBytes!!,
+                                        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+
                                 imageBitmap != null -> {
                                     Image(
                                         bitmap = imageBitmap,
@@ -438,6 +468,23 @@ fun MessageBubble(
                             }
 
                             // Pure photo bubble: overlay ONLY timestamp + lock + double ticks in bottom-right
+                            if (isAnimated && hasVisual) {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = Color.Black.copy(alpha = 0.6f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(start = 7.dp, bottom = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "GIF",
+                                        color = Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
                             if (isPurePhoto) {
                                 Box(
                                     modifier = Modifier
@@ -480,12 +527,27 @@ fun MessageBubble(
                         }
 
                         if (!isInlineCard) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = message.content,
-                                fontSize = 14.sp,
-                                color = colors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 6.dp)
+                            Spacer(modifier = Modifier.height(3.dp))
+                            MessageTextWithMeta(
+                                textContent = { onTextLayout ->
+                                    EmojiAwareMessageText(
+                                        text = message.content,
+                                        baseFontSize = 14.sp,
+                                        baseLineHeight = 19.sp,
+                                        color = colors.textPrimary,
+                                        onTextLayout = onTextLayout
+                                    )
+                                },
+                                metaContent = {
+                                    MessageMetaRow(
+                                        timeLabel = timeLabel,
+                                        isOutgoing = message.isOutgoing,
+                                        status = message.status
+                                    )
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp)
                             )
                         }
                     }
@@ -874,41 +936,38 @@ fun MessageBubble(
                                 }
                             }
                         }
-                        Text(
-                            text = bodyText,
-                            fontSize = 15.sp,
-                            lineHeight = 20.sp,
-                            color = colors.textPrimary
+                        MessageTextWithMeta(
+                            textContent = { onTextLayout ->
+                                EmojiAwareMessageText(
+                                    text = bodyText,
+                                    baseFontSize = 15.sp,
+                                    baseLineHeight = 20.sp,
+                                    color = colors.textPrimary,
+                                    onTextLayout = onTextLayout
+                                )
+                            },
+                            metaContent = {
+                                MessageMetaRow(
+                                    timeLabel = timeLabel,
+                                    isOutgoing = message.isOutgoing,
+                                    status = message.status
+                                )
+                            },
+                            modifier = if (quote != null) Modifier.fillMaxWidth() else Modifier
                         )
                     }
 
                     MessageType.SYSTEM -> {}
                 }
 
-                if (!isInlineCard) {
+                if (message.type == MessageType.VOICE_NOTE) {
                     Spacer(modifier = Modifier.height(2.dp))
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.End)
-                            .padding(horizontal = if (message.type == MessageType.IMAGE) 6.dp else 0.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = "Encrypted",
-                            tint = colors.textSecondary.copy(alpha = 0.65f),
-                            modifier = Modifier.size(10.dp)
-                        )
-                        Text(
-                            text = timeLabel,
-                            fontSize = 11.sp,
-                            color = colors.textSecondary
-                        )
-                        if (message.isOutgoing) {
-                            ReceiptTicks(status = message.status, size = 15.dp)
-                        }
-                    }
+                    MessageMetaRow(
+                        timeLabel = timeLabel,
+                        isOutgoing = message.isOutgoing,
+                        status = message.status,
+                        modifier = Modifier.align(Alignment.End)
+                    )
                 }
             }
         }
@@ -992,4 +1051,243 @@ internal fun formatFileSize(bytes: Long): String = when {
     bytes < 1024L -> "$bytes B"
     bytes < 1024L * 1024L -> "%.1f KB".format(bytes / 1024f)
     else -> "%.1f MB".format(bytes / (1024f * 1024f))
+}
+
+private val EMOJI_BUBBLE_FONT_SIZE = 26.sp
+private val EMOJI_ONLY_LINE_HEIGHT = 33.sp
+
+private data class ParsedEmojiText(
+    val hasEmoji: Boolean,
+    val isEmojiOnly: Boolean,
+    val annotated: androidx.compose.ui.text.AnnotatedString?
+)
+
+private fun isEmojiCluster(cluster: String): Boolean {
+    if (cluster.isEmpty()) return false
+    var i = 0
+    while (i < cluster.length) {
+        val cp = cluster.codePointAt(i)
+        if (cp == 0xFE0F || cp == 0x20E3) return true
+        if (cp in 0x1F000..0x1FAFF ||
+            cp in 0x2600..0x27BF ||
+            cp in 0x2300..0x23FF ||
+            cp in 0x2B00..0x2BFF ||
+            cp == 0x203C ||
+            cp == 0x2049 ||
+            cp == 0x2139 ||
+            cp in 0x2194..0x21AA ||
+            cp in 0x25AA..0x25FE ||
+            cp == 0x2934 ||
+            cp == 0x2935 ||
+            cp == 0x3030 ||
+            cp == 0x303D ||
+            cp == 0x3297 ||
+            cp == 0x3299
+        ) {
+            return true
+        }
+        i += Character.charCount(cp)
+    }
+    return false
+}
+
+private fun parseEmojiText(text: String): ParsedEmojiText {
+    if (text.isEmpty()) return ParsedEmojiText(false, false, null)
+    // Fast path: pure ASCII never contains emoji
+    var hasNonAscii = false
+    for (idx in text.indices) {
+        if (text[idx].code >= 0x80) {
+            hasNonAscii = true
+            break
+        }
+    }
+    if (!hasNonAscii) return ParsedEmojiText(false, false, null)
+
+    val iterator = BreakIterator.getCharacterInstance()
+    iterator.setText(text)
+    val emojiRanges = ArrayList<IntRange>()
+    var onlyEmojiOrSpace = true
+    var start = iterator.first()
+    var end = iterator.next()
+    while (end != BreakIterator.DONE) {
+        val cluster = text.substring(start, end)
+        if (isEmojiCluster(cluster)) {
+            emojiRanges.add(start until end)
+        } else if (cluster.isNotBlank()) {
+            onlyEmojiOrSpace = false
+        }
+        start = end
+        end = iterator.next()
+    }
+
+    if (emojiRanges.isEmpty()) return ParsedEmojiText(false, false, null)
+    if (onlyEmojiOrSpace) return ParsedEmojiText(hasEmoji = true, isEmojiOnly = true, annotated = null)
+
+    val annotated = buildAnnotatedString {
+        append(text)
+        for (range in emojiRanges) {
+            addStyle(SpanStyle(fontSize = EMOJI_BUBBLE_FONT_SIZE), range.first, range.last + 1)
+        }
+    }
+    return ParsedEmojiText(hasEmoji = true, isEmojiOnly = false, annotated = annotated)
+}
+
+@Composable
+private fun MessageMetaRow(
+    timeLabel: String,
+    isOutgoing: Boolean,
+    status: MessageStatus,
+    modifier: Modifier = Modifier
+) {
+    val colors = VaultChatThemeTokens.colors
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Lock,
+            contentDescription = "Encrypted",
+            tint = colors.textSecondary.copy(alpha = 0.65f),
+            modifier = Modifier.size(10.dp)
+        )
+        Text(
+            text = timeLabel,
+            fontSize = 11.sp,
+            color = colors.textSecondary
+        )
+        if (isOutgoing) {
+            ReceiptTicks(status = status, size = 15.dp)
+        }
+    }
+}
+
+private class TextLineMetrics {
+    var lineCount: Int = 0
+    var lastLineWidth: Float = 0f
+    var lastLineBaseline: Float = 0f
+}
+
+/**
+ * WhatsApp-style text + timestamp layout: places the lock/time/ticks inline to the
+ * right of the last line when space allows, aligning the timer's top edge with the
+ * bottom (baseline) of the message text, and tucks them closely below when full.
+ */
+@Composable
+private fun MessageTextWithMeta(
+    textContent: @Composable (onTextLayout: (TextLayoutResult) -> Unit) -> Unit,
+    metaContent: @Composable () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val metrics = remember { TextLineMetrics() }
+    val onTextLayout: (TextLayoutResult) -> Unit = remember(metrics) {
+        { result ->
+            metrics.lineCount = result.lineCount
+            if (result.lineCount > 0) {
+                val last = result.lineCount - 1
+                metrics.lastLineWidth = (result.getLineRight(last) - result.getLineLeft(last)).coerceAtLeast(0f)
+                metrics.lastLineBaseline = result.getLineBaseline(last)
+            } else {
+                metrics.lastLineWidth = 0f
+                metrics.lastLineBaseline = 0f
+            }
+        }
+    }
+
+    Layout(
+        content = {
+            textContent(onTextLayout)
+            metaContent()
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val gapPx = 8.dp.roundToPx()
+        val belowPullPx = 3.dp.roundToPx()
+        val metaTopAdjustPx = 1.dp.roundToPx()
+
+        val metaPlaceable = measurables[1].measure(Constraints(maxWidth = constraints.maxWidth))
+        val textPlaceable = measurables[0].measure(constraints.copy(minWidth = 0))
+
+        val lastLineWidth = if (metrics.lineCount > 0) {
+            kotlin.math.ceil(metrics.lastLineWidth).toInt().coerceAtLeast(0)
+        } else {
+            textPlaceable.width
+        }
+
+        val fitsInline = lastLineWidth + gapPx + metaPlaceable.width <= constraints.maxWidth
+        val totalWidth = if (fitsInline) {
+            maxOf(textPlaceable.width, lastLineWidth + gapPx + metaPlaceable.width, constraints.minWidth)
+        } else {
+            maxOf(textPlaceable.width, metaPlaceable.width, constraints.minWidth)
+        }.coerceAtMost(constraints.maxWidth)
+
+        val metaY = if (fitsInline) {
+            if (metrics.lineCount > 0) {
+                // Align top of timer/ticks with the bottom (baseline) of the last line of message text
+                (metrics.lastLineBaseline - metaTopAdjustPx).toInt().coerceAtLeast(0)
+            } else {
+                (textPlaceable.height - metaPlaceable.height / 2).coerceAtLeast(0)
+            }
+        } else {
+            (textPlaceable.height - belowPullPx).coerceAtLeast(0)
+        }
+
+        val totalHeight = maxOf(textPlaceable.height, metaY + metaPlaceable.height)
+
+        layout(totalWidth, totalHeight) {
+            textPlaceable.placeRelative(0, 0)
+            val metaX = totalWidth - metaPlaceable.width
+            metaPlaceable.placeRelative(metaX, metaY)
+        }
+    }
+}
+
+@Composable
+private fun EmojiAwareMessageText(
+    text: String,
+    baseFontSize: TextUnit,
+    baseLineHeight: TextUnit,
+    color: Color,
+    modifier: Modifier = Modifier,
+    onTextLayout: (TextLayoutResult) -> Unit = {}
+) {
+    val parsed = remember(text) { parseEmojiText(text) }
+    val baseStyle = LocalTextStyle.current
+    when {
+        parsed.isEmojiOnly -> {
+            Text(
+                text = text,
+                style = baseStyle.copy(
+                    fontSize = EMOJI_BUBBLE_FONT_SIZE,
+                    lineHeight = EMOJI_ONLY_LINE_HEIGHT,
+                    color = color
+                ),
+                onTextLayout = onTextLayout,
+                modifier = modifier
+            )
+        }
+        parsed.hasEmoji && parsed.annotated != null -> {
+            // Clear inherited Material lineHeight so lines containing 30.sp emojis expand without clipping
+            Text(
+                text = parsed.annotated,
+                style = baseStyle.copy(
+                    fontSize = baseFontSize,
+                    lineHeight = TextUnit.Unspecified,
+                    color = color
+                ),
+                onTextLayout = onTextLayout,
+                modifier = modifier
+            )
+        }
+        else -> {
+            Text(
+                text = text,
+                fontSize = baseFontSize,
+                lineHeight = baseLineHeight,
+                color = color,
+                onTextLayout = onTextLayout,
+                modifier = modifier
+            )
+        }
+    }
 }

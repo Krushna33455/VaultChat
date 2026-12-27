@@ -83,7 +83,15 @@ interface ChatDao {
         unreadCount: Int
     )
 
-    @Query("UPDATE chats SET lastMessageStatus = :status WHERE id = :chatId AND lastMessageSenderId = :senderId")
+    @Query(
+        """
+        UPDATE chats SET lastMessageStatus = :status
+        WHERE id = :chatId AND lastMessageSenderId = :senderId
+          AND NOT (lastMessageStatus = 'READ' AND :status != 'READ')
+          AND NOT (lastMessageStatus = 'DELIVERED' AND :status IN ('SENDING', 'SENT', 'FAILED'))
+          AND NOT (lastMessageStatus = 'SENT' AND :status IN ('SENDING', 'FAILED'))
+        """
+    )
     suspend fun updateLastMessageStatusForSender(chatId: String, senderId: String, status: String)
 
     @Query("DELETE FROM chats WHERE id = :chatId")
