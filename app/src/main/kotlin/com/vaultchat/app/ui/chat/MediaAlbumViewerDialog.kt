@@ -97,13 +97,15 @@ sealed interface ChatTimelineItem {
  * Groups consecutive same-sender non-deleted IMAGE/VIDEO messages sent within 2 minutes
  * into a single WhatsApp-style album bubble.
  */
+private const val BATCH_GROUP_WINDOW_MS = 50L
+
 fun groupTimelineItems(messages: List<Message>): List<ChatTimelineItem> {
     if (messages.isEmpty()) return emptyList()
     val result = ArrayList<ChatTimelineItem>(messages.size)
     var i = 0
     while (i < messages.size) {
         val current = messages[i]
-        // Collapse consecutive deleted album photos/videos from the same sender into 1 clean deleted bubble
+        // Collapse consecutive deleted batch-album photos/videos from the same sender into 1 clean deleted bubble
         if (current.isDeleted &&
             !current.isSystemMessage &&
             (current.type == MessageType.IMAGE || current.type == MessageType.VIDEO)
@@ -117,7 +119,7 @@ fun groupTimelineItems(messages: List<Message>): List<ChatTimelineItem> {
                     (next.type == MessageType.IMAGE || next.type == MessageType.VIDEO) &&
                     next.isOutgoing == current.isOutgoing &&
                     next.senderId == current.senderId &&
-                    kotlin.math.abs(next.timestamp - lastTs) <= 120_000L
+                    kotlin.math.abs(next.timestamp - lastTs) <= BATCH_GROUP_WINDOW_MS
                 if (sameDeletedGroup) {
                     lastTs = next.timestamp
                     j++
@@ -146,7 +148,7 @@ fun groupTimelineItems(messages: List<Message>): List<ChatTimelineItem> {
                 (next.type == MessageType.IMAGE || next.type == MessageType.VIDEO) &&
                 next.isOutgoing == current.isOutgoing &&
                 next.senderId == current.senderId &&
-                kotlin.math.abs(next.timestamp - group.last().timestamp) <= 120_000L
+                kotlin.math.abs(next.timestamp - group.last().timestamp) <= BATCH_GROUP_WINDOW_MS
             if (sameGroup) {
                 group.add(next)
                 j++
