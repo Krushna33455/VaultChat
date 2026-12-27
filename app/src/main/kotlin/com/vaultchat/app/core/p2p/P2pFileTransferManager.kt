@@ -41,8 +41,27 @@ import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.Deflater
 import java.util.zip.Inflater
+
+/**
+ * Ensures WebRTC native library initialization happens exactly once per process across
+ * both P2P file transfers and P2P voice/video calls.
+ */
+object VaultWebRtcInitializer {
+    private val initialized = AtomicBoolean(false)
+
+    fun ensureInitialized(context: Context) {
+        if (initialized.compareAndSet(false, true)) {
+            PeerConnectionFactory.initialize(
+                PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                    .setEnableInternalTracer(false)
+                    .createInitializationOptions()
+            )
+        }
+    }
+}
 
 data class OutgoingFileSpec(
     val chatId: String,
@@ -185,11 +204,7 @@ class P2pFileTransferManager(
         factory?.let { return it }
         synchronized(factoryLock) {
             factory?.let { return it }
-            PeerConnectionFactory.initialize(
-                PeerConnectionFactory.InitializationOptions.builder(appContext)
-                    .setEnableInternalTracer(false)
-                    .createInitializationOptions()
-            )
+            VaultWebRtcInitializer.ensureInitialized(appContext)
             val created = PeerConnectionFactory.builder()
                 .createPeerConnectionFactory()
             factory = created

@@ -14,6 +14,7 @@ import com.vaultchat.app.R
  */
 object NotificationChannels {
     const val CHANNEL_MESSAGES_ID = "vaultchat_messages"
+    const val CHANNEL_CALLS_ID = "vaultchat_calls"
     const val CHANNEL_SECURITY_ID = "vaultchat_security"
     const val CHANNEL_RELAY_ID = "vaultchat_relay"
 
@@ -76,7 +77,22 @@ object NotificationChannels {
                 lockscreenVisibility = NotificationCompat.VISIBILITY_SECRET
             }
 
+            val callsChannel = NotificationChannel(
+                CHANNEL_CALLS_ID,
+                "Encrypted Calls",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alerts for incoming direct P2P encrypted voice and video calls."
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 600L, 500L, 600L)
+                enableLights(true)
+                lightColor = 0xFF25D366.toInt()
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                setShowBadge(false)
+            }
+
             manager.createNotificationChannel(messageChannel)
+            manager.createNotificationChannel(callsChannel)
             manager.createNotificationChannel(securityChannel)
             manager.createNotificationChannel(relayChannel)
         }

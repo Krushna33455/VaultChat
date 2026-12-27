@@ -36,10 +36,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallMissed
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MissedVideoCall
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
@@ -126,8 +130,99 @@ fun MessageBubble(
         TIME_FORMATTER.get()?.format(Date(message.timestamp)).orEmpty()
     }
 
-    // Centered system notice (room joins, disappearing timer changes, permission/removal updates)
+    // WhatsApp-style call log bubble vs centered system notice
     if (message.type == MessageType.SYSTEM || message.isSystemMessage) {
+        val callInfo = remember(message.content) { parseCallLogBubble(message.content) }
+        if (callInfo != null) {
+            val (isVideoCall, isUnanswered, subtitle) = callInfo
+            val iconBg = when {
+                isUnanswered -> Color(0xFFEF5350).copy(alpha = 0.22f)
+                message.isOutgoing -> Color.White.copy(alpha = 0.16f)
+                else -> Color.White.copy(alpha = 0.14f)
+            }
+            val iconTint = if (isUnanswered) Color(0xFFEF5350) else colors.textPrimary
+            Row(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+                horizontalArrangement = if (message.isOutgoing) Arrangement.End else Arrangement.Start
+            ) {
+                val innerCardColor = if (message.isOutgoing) {
+                    Color.Black.copy(alpha = 0.22f)
+                } else {
+                    Color.Black.copy(alpha = 0.20f)
+                }
+                Surface(
+                    shape = bubbleShape,
+                    color = bubbleColor,
+                    shadowElevation = 0.dp,
+                    modifier = Modifier.widthIn(min = 212.dp, max = 264.dp)
+                ) {
+                    Box(modifier = Modifier.padding(4.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = innerCardColor,
+                            shadowElevation = 0.dp
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(min = 204.dp)
+                                    .padding(horizontal = 10.dp, vertical = 9.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(end = 36.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(iconBg),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = when {
+                                                isVideoCall && isUnanswered -> Icons.Rounded.MissedVideoCall
+                                                isVideoCall -> Icons.Rounded.Videocam
+                                                isUnanswered -> Icons.Rounded.CallMissed
+                                                else -> Icons.Rounded.Call
+                                            },
+                                            contentDescription = if (isVideoCall) "Video call" else "Voice call",
+                                            tint = iconTint,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Text(
+                                            text = if (isVideoCall) "Video call" else "Voice call",
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.textPrimary,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = subtitle,
+                                            fontSize = 12.5.sp,
+                                            color = colors.textSecondary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = timeLabel,
+                                    fontSize = 10.5.sp,
+                                    color = colors.textSecondary.copy(alpha = 0.85f),
+                                    modifier = Modifier.align(Alignment.BottomEnd)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         Box(
             modifier = modifier
                 .fillMaxWidth()
@@ -1053,6 +1148,32 @@ internal fun formatFileSize(bytes: Long): String = when {
     else -> "%.1f MB".format(bytes / (1024f * 1024f))
 }
 
+private val CALL_DURATION_REGEX = Regex("""\b(\d+:\d{2})\b""")
+
+/**
+ * Parses new and legacy call-log system messages into (isVideo, isUnanswered, subtitle)
+ * so they render as authentic WhatsApp-style call bubbles instead of centered yellow pills.
+ */
+private fun parseCallLogBubble(content: String): Triple<Boolean, Boolean, String>? {
+    val trimmed = content.trim()
+    val lower = trimmed.lowercase(Locale.ROOT)
+    val isCallEntry = lower.startsWith("voice call") ||
+        lower.startsWith("video call") ||
+        lower.startsWith("encrypted voice call") ||
+        lower.startsWith("encrypted video call") ||
+        lower.startsWith("missed encrypted voice call") ||
+        lower.startsWith("missed encrypted video call")
+    if (!isCallEntry) return null
+
+    val isVideo = lower.contains("video call")
+    val durationMatch = CALL_DURATION_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+    return if (durationMatch != null) {
+        Triple(isVideo, false, durationMatch)
+    } else {
+        Triple(isVideo, true, "No answer")
+    }
+}
+
 private val EMOJI_BUBBLE_FONT_SIZE = 26.sp
 private val EMOJI_ONLY_LINE_HEIGHT = 33.sp
 
@@ -1202,8 +1323,9 @@ private fun MessageTextWithMeta(
         modifier = modifier
     ) { measurables, constraints ->
         val gapPx = 8.dp.roundToPx()
-        val belowPullPx = 3.dp.roundToPx()
-        val metaTopAdjustPx = 1.dp.roundToPx()
+        val belowPullPx = 4.dp.roundToPx()
+        // Compensate for top leading inside MessageMetaRow so the visible top of timer digits aligns with message text baseline
+        val metaTopAdjustPx = 4.dp.roundToPx()
 
         val metaPlaceable = measurables[1].measure(Constraints(maxWidth = constraints.maxWidth))
         val textPlaceable = measurables[0].measure(constraints.copy(minWidth = 0))

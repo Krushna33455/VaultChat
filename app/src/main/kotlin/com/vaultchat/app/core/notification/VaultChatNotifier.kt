@@ -31,6 +31,14 @@ interface MessageAlertNotifier {
     )
 
     fun cancelChatNotification(chatId: String)
+
+    fun notifyIncomingCall(
+        chatId: String,
+        callerName: String,
+        isVideo: Boolean
+    ) {}
+
+    fun cancelCallNotification() {}
 }
 
 /**
@@ -46,6 +54,7 @@ class VaultChatNotifier(
         const val EXTRA_REPLY_KEY = "extra_reply_text"
         const val ACTION_MARK_READ = "com.vaultchat.app.ACTION_MARK_READ"
         const val ACTION_QUICK_REPLY = "com.vaultchat.app.ACTION_QUICK_REPLY"
+        private const val CALL_NOTIFICATION_ID = 900100
 
         /** Updated by MainActivity and VaultChatNavHost so open chats vibrate mildly with no notification. */
         @Volatile
@@ -166,6 +175,70 @@ class VaultChatNotifier(
 
     override fun cancelChatNotification(chatId: String) {
         NotificationManagerCompat.from(context).cancel(chatId.hashCode())
+    }
+
+    override fun notifyIncomingCall(
+        chatId: String,
+        callerName: String,
+        isVideo: Boolean
+    ) {
+        // When app is already visible, the full-screen CallScreen overlay handles everything cleanly
+        if (isAppInForeground) return
+        NotificationChannels.createAll(context)
+        val hasPostPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        if (!hasPostPermission) return
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            context,
+            CALL_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val publicNotification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_CALLS_ID)
+            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setContentTitle("VaultChat")
+            .setContentText(if (isVideo) "Incoming encrypted video call" else "Incoming encrypted voice call")
+            .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
+            .build()
+
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val isSilent = am?.ringerMode == android.media.AudioManager.RINGER_MODE_SILENT
+        val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_CALLS_ID)
+            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
+            .setContentTitle(callerName)
+            .setContentText(if (isVideo) "Incoming encrypted video call" else "Incoming encrypted voice call")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
+            .setSilent(isSilent)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setContentIntent(openPendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(CALL_NOTIFICATION_ID, notification)
+        }
+    }
+
+    override fun cancelCallNotification() {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(CALL_NOTIFICATION_ID)
+        }
     }
 
     /**

@@ -165,4 +165,8 @@ interface ChatRepository {
     fun cacheThumbnail(fileName: String, bitmap: android.graphics.Bitmap) {}
     fun preloadAllChats() {}
     suspend fun prepareChatForOpen(chatId: String) {}
+    fun setLocalPresenceOnline(isOnline: Boolean) {}
+
+    val callManager: com.vaultchat.app.core.call.VaultCallManager?
+        get() = null
 }

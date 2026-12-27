@@ -1,9 +1,16 @@
 package com.vaultchat.app.ui.navigation
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,19 +30,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vaultchat.app.core.call.CallUiState
 import com.vaultchat.app.core.notification.VaultChatNotifier
 import com.vaultchat.app.di.AppContainer
 import com.vaultchat.app.di.VaultChatViewModelFactory
+import com.vaultchat.app.ui.call.CallScreen
 import com.vaultchat.app.ui.chat.ChatScreen
 import com.vaultchat.app.ui.chat.ChatViewModel
 import com.vaultchat.app.ui.home.HomeScreen
 import com.vaultchat.app.ui.home.HomeViewModel
 import com.vaultchat.app.ui.profile.ProfileScreen
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 object VaultChatRoutes {
@@ -67,6 +80,21 @@ fun VaultChatNavHost(
     onInviteLinkConsumed: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val callManager = container.chatRepository.callManager
+    val fallbackCallState = remember { MutableStateFlow(CallUiState()) }
+    val callState by (callManager?.uiState ?: fallbackCallState).collectAsStateWithLifecycle()
+    var pendingAcceptVideo by remember { mutableStateOf(false) }
+    val acceptCallPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true
+        if (micGranted) {
+            callManager?.acceptIncomingCall()
+        } else {
+            callManager?.declineIncomingCall()
+        }
+    }
     val slideProgress = remember { Animatable(0f) }
     var activeChatId by remember { mutableStateOf<String?>(null) }
     var activeTargetMessageId by remember { mutableStateOf<String?>(null) }
@@ -223,9 +251,51 @@ fun VaultChatNavHost(
                         viewModel = chatViewModel,
                         targetMessageId = activeTargetMessageId,
                         onTargetMessageConsumed = { activeTargetMessageId = null },
+                        onStartCall = { isVideo ->
+                            val room = chatViewModel.getInviteRoom()
+                            if (room != null && !room.isGroup && !room.isTerminated && !room.isRemoved && !room.isExpired) {
+                                callManager?.startOutgoingCall(room, isVideo)
+                            }
+                        },
                         onNavigateBack = { closeChat() }
                     )
                 }
+            }
+        }
+
+        // Full-screen P2P encrypted Voice & Video Call overlay (works over Home, Profile, or any Chat)
+        AnimatedVisibility(
+            visible = callManager != null && callState.isActiveOrRinging,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180))
+        ) {
+            if (callManager != null) {
+                CallScreen(
+                    state = callState,
+                    callManager = callManager,
+                    onAccept = {
+                        pendingAcceptVideo = callState.isVideo
+                        val needed = buildList {
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                add(Manifest.permission.RECORD_AUDIO)
+                            }
+                            if (pendingAcceptVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                                add(Manifest.permission.CAMERA)
+                            }
+                        }
+                        if (needed.isEmpty()) {
+                            callManager.acceptIncomingCall()
+                        } else {
+                            acceptCallPermissionLauncher.launch(needed.toTypedArray())
+                        }
+                    },
+                    onDecline = { callManager.declineIncomingCall() },
+                    onEnd = { callManager.endCall() },
+                    onToggleMute = { callManager.toggleMute() },
+                    onToggleSpeaker = { callManager.toggleSpeaker() },
+                    onToggleCamera = { callManager.toggleCamera() },
+                    onSwitchCamera = { callManager.switchCamera() }
+                )
             }
         }
     }

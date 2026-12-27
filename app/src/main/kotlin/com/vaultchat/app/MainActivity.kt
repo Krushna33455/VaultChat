@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -15,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.vaultchat.app.core.call.CallPhase
 import com.vaultchat.app.core.notification.MessageRelayService
 import com.vaultchat.app.core.notification.VaultChatNotifier
 import com.vaultchat.app.ui.navigation.VaultChatNavHost
@@ -61,16 +63,30 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         VaultChatNotifier.isAppInForeground = true
+        (application as VaultChatApplication).container.chatRepository.setLocalPresenceOnline(true)
     }
 
     override fun onPause() {
         VaultChatNotifier.isAppInForeground = false
+        (application as VaultChatApplication).container.chatRepository.setLocalPresenceOnline(false)
         super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            val callManager = (application as VaultChatApplication).container.chatRepository.callManager
+            if (callManager?.uiState?.value?.phase == CallPhase.INCOMING_RINGING) {
+                callManager.silenceIncomingCall()
+                // Consume key so only this call is silenced (system ring volume remains unchanged)
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun handleIntent(intent: Intent?) {

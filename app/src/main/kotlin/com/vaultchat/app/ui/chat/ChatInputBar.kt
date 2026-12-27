@@ -10,6 +10,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,9 +19,11 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -68,9 +72,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -155,20 +162,74 @@ fun ChatInputBar(
 ) {
     val colors = VaultChatThemeTokens.colors
     val context = LocalContext.current
+    val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val inputFocusRequester = remember { FocusRequester() }
+    val inputInteractionSource = remember { MutableInteractionSource() }
     val hasText = inputText.isNotBlank()
     var showEmojiPicker by remember { mutableStateOf(false) }
     var selectedCategory by remember { mutableIntStateOf(0) } // 0 = Recent + All
     var recentEmojis by remember { mutableStateOf(loadRecentEmojis(context)) }
     val allEmojis = remember { EMOJI_CATEGORIES.flatMap { it.second }.distinct() }
 
+    // Manage cursor/selection explicitly so inserting/deleting emojis always advances the caret
+    var fieldValue by remember {
+        mutableStateOf(TextFieldValue(text = inputText, selection = TextRange(inputText.length)))
+    }
+    if (fieldValue.text != inputText) {
+        fieldValue = TextFieldValue(text = inputText, selection = TextRange(inputText.length))
+    }
+
+    // Close emoji panel immediately if user taps inside an already-focused message box
+    LaunchedEffect(inputInteractionSource) {
+        inputInteractionSource.interactions.collect { interaction ->
+            if (interaction is PressInteraction.Press && showEmojiPicker) {
+                showEmojiPicker = false
+            }
+        }
+    }
+
+    // Also close emoji panel if the system keyboard opens via any external transition
+    val isImeOpen = WindowInsets.ime.getBottom(density) > 0
+    var wasImeOpen by remember { mutableStateOf(isImeOpen) }
+    LaunchedEffect(isImeOpen) {
+        if (isImeOpen && !wasImeOpen && showEmojiPicker) {
+            showEmojiPicker = false
+        }
+        wasImeOpen = isImeOpen
+    }
+
     fun onEmojiTapped(emoji: String) {
-        onInputChange(inputText + emoji)
+        val current = fieldValue
+        val start = current.selection.min.coerceIn(0, current.text.length)
+        val end = current.selection.max.coerceIn(0, current.text.length)
+        val updatedText = current.text.replaceRange(start, end, emoji)
+        val newCursor = start + emoji.length
+        fieldValue = TextFieldValue(text = updatedText, selection = TextRange(newCursor))
+        onInputChange(updatedText)
         val updated = (listOf(emoji) + recentEmojis.filterNot { it == emoji }).take(MAX_RECENT_EMOJIS)
         if (updated != recentEmojis) {
             recentEmojis = updated
             saveRecentEmojis(context, updated)
+        }
+    }
+
+    fun onEmojiBackspace() {
+        val current = fieldValue
+        if (current.text.isEmpty()) return
+        val start = current.selection.min.coerceIn(0, current.text.length)
+        val end = current.selection.max.coerceIn(0, current.text.length)
+        if (start != end) {
+            val updatedText = current.text.removeRange(start, end)
+            fieldValue = TextFieldValue(text = updatedText, selection = TextRange(start))
+            onInputChange(updatedText)
+        } else if (start > 0) {
+            val before = current.text.substring(0, start)
+            val codePointCount = before.codePointCount(0, before.length)
+            val cut = before.offsetByCodePoints(0, (codePointCount - 1).coerceAtLeast(0))
+            val updatedText = current.text.removeRange(cut, start)
+            fieldValue = TextFieldValue(text = updatedText, selection = TextRange(cut))
+            onInputChange(updatedText)
         }
     }
 
@@ -353,8 +414,14 @@ fun ChatInputBar(
                                 )
                             }
                             BasicTextField(
-                                value = inputText,
-                                onValueChange = onInputChange,
+                                value = fieldValue,
+                                onValueChange = { next ->
+                                    fieldValue = next
+                                    if (next.text != inputText) {
+                                        onInputChange(next.text)
+                                    }
+                                },
+                                interactionSource = inputInteractionSource,
                                 textStyle = TextStyle(
                                     fontSize = 16.sp,
                                     color = colors.textPrimary
@@ -478,13 +545,7 @@ fun ChatInputBar(
                             }
                         }
                         IconButton(
-                            onClick = {
-                                if (inputText.isNotEmpty()) {
-                                    val codePointCount = inputText.codePointCount(0, inputText.length)
-                                    val cut = inputText.offsetByCodePoints(0, codePointCount - 1)
-                                    onInputChange(inputText.substring(0, cut))
-                                }
-                            },
+                            onClick = ::onEmojiBackspace,
                             modifier = Modifier.size(36.dp)
                         ) {
                             Icon(

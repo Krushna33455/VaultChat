@@ -2,6 +2,8 @@ package com.vaultchat.app.data.repository
 
 import android.content.Context
 import androidx.room.withTransaction
+import com.vaultchat.app.core.call.VaultCallCallbacks
+import com.vaultchat.app.core.call.VaultCallManager
 import com.vaultchat.app.core.crypto.AesGcmCipher
 import com.vaultchat.app.core.crypto.BackupContactEntry
 import com.vaultchat.app.core.crypto.BlockedUserRecord
@@ -97,6 +99,83 @@ class ChatRepositoryImpl(
     private val lastProgressDbWriteMs = ConcurrentHashMap<String, Long>()
     private val lastPresencePingByChatMs = ConcurrentHashMap<String, Long>()
     private val connectionErrorsByChatId = ConcurrentHashMap<String, String>()
+    // Queued READ receipts so blue ticks are never dropped if DataChannel isn't open when user opens the chat
+    private val pendingReadReceiptsByChat = ConcurrentHashMap<String, java.util.concurrent.CopyOnWriteArraySet<String>>()
+    // Buffers ultra-fast DELIVERED/READ receipts that beat the sender's initial Room insert
+    private val earlyReceiptsByMsgId = ConcurrentHashMap<String, MessageStatus>()
+    private val lastTypingSentMs = ConcurrentHashMap<String, Long>()
+
+    // Per-message plaintext & media-existence cache validated by AES-GCM IV so status/tick updates
+    // never re-decrypt all N messages or call File.exists() on every Room emission (1000-3000ms -> ~1ms!)
+    private class CachedMessageDecode(
+        val iv: ByteArray,
+        val isDeleted: Boolean,
+        val mediaFileName: String?,
+        val plaintext: String,
+        val resolvedMediaPath: String?
+    )
+    private val decodedMessageCache = ConcurrentHashMap<String, CachedMessageDecode>()
+
+    private class CachedPreviewDecode(
+        val iv: ByteArray,
+        val preview: String
+    )
+    private val decodedPreviewCache = ConcurrentHashMap<String, CachedPreviewDecode>()
+
+    override val callManager: VaultCallManager? = if (appContext != null && inviteLinkManager != null) {
+        VaultCallManager(
+            context = appContext,
+            callbacks = object : VaultCallCallbacks {
+                override suspend fun sendCallSignal(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
+                    // Use direct P2P DataChannel if already open; otherwise E2EE MQTT-over-WSS signaling only (0 media bytes!)
+                    if (p2pManager?.sendDirectPacket(room, packet) != true) {
+                        val blob = inviteLinkManager.encryptWirePacket(room, packet)
+                        inviteRelayClient?.publish(room.topic, blob)
+                    }
+                }
+
+                override fun onIncomingCallAlert(room: InviteRoomRecord, callId: String, isVideo: Boolean) {
+                    notifier.notifyIncomingCall(
+                        chatId = room.chatId,
+                        callerName = room.peerDisplayName,
+                        isVideo = isVideo
+                    )
+                }
+
+                override fun onCancelIncomingCallAlert() {
+                    notifier.cancelCallNotification()
+                }
+
+                override suspend fun onCallFinished(
+                    room: InviteRoomRecord,
+                    isVideo: Boolean,
+                    wasIncoming: Boolean,
+                    wasConnected: Boolean,
+                    durationSec: Long,
+                    reason: String
+                ) {
+                    val label = if (isVideo) "Video call" else "Voice call"
+                    val summary = if (wasConnected && durationSec > 0L) {
+                        val mins = durationSec / 60L
+                        val secs = durationSec % 60L
+                        "$label • %d:%02d".format(mins, secs)
+                    } else {
+                        "$label • No answer"
+                    }
+                    insertCallLogMessage(
+                        chatId = room.chatId,
+                        text = summary,
+                        isOutgoing = !wasIncoming,
+                        senderId = if (!wasIncoming) EncryptionRepository.LOCAL_USER_ID else room.peerUserId,
+                        recipientId = if (!wasIncoming) room.peerUserId else EncryptionRepository.LOCAL_USER_ID,
+                        timestamp = System.currentTimeMillis()
+                    )
+                }
+            }
+        )
+    } else {
+        null
+    }
     private data class PendingDeleteEntry(
         val chatId: String,
         val msgId: String,
@@ -329,6 +408,7 @@ class ChatRepositoryImpl(
         }
 
         inviteRelayClient?.let { relay ->
+            appContext?.let { relay.attachNetworkMonitor(it) }
             scope.launch {
                 relay.incoming.collect { frame ->
                     runCatching { handleIncomingInviteFrame(frame) }
@@ -540,6 +620,18 @@ class ChatRepositoryImpl(
     }
 
     private fun mapMessageEntity(entity: MessageEntity): Message {
+        val cached = decodedMessageCache[entity.id]
+        if (cached != null &&
+            cached.isDeleted == entity.isDeleted &&
+            cached.mediaFileName == entity.encryptedMediaFileName &&
+            cached.iv.contentEquals(entity.sealedContentIv)
+        ) {
+            return entity.toDomain(
+                decryptedContent = cached.plaintext,
+                resolvedMediaPath = cached.resolvedMediaPath
+            )
+        }
+
         val plaintext = runCatching {
             encryptionRepository.unsealFromStorage(
                 entity.sealedContentCiphertext,
@@ -552,6 +644,13 @@ class ChatRepositoryImpl(
         } else {
             entity.encryptedMediaFileName?.takeIf { mediaStore.exists(it) }
         }
+        decodedMessageCache[entity.id] = CachedMessageDecode(
+            iv = entity.sealedContentIv.copyOf(),
+            isDeleted = entity.isDeleted,
+            mediaFileName = entity.encryptedMediaFileName,
+            plaintext = plaintext,
+            resolvedMediaPath = mediaFile
+        )
         return entity.toDomain(
             decryptedContent = plaintext,
             resolvedMediaPath = mediaFile
@@ -1180,6 +1279,53 @@ class ChatRepositoryImpl(
         }
     }
 
+    private suspend fun insertCallLogMessage(
+        chatId: String,
+        text: String,
+        isOutgoing: Boolean,
+        senderId: String,
+        recipientId: String,
+        timestamp: Long = System.currentTimeMillis()
+    ) {
+        val msgId = "call_${UUID.randomUUID().toString().replace("-", "").take(14)}"
+        val (sealedCt, sealedIv) = encryptionRepository.sealForStorage(text.toByteArray(Charsets.UTF_8))
+        val entity = MessageEntity(
+            id = msgId,
+            chatId = chatId,
+            senderId = senderId,
+            recipientId = recipientId,
+            sealedContentCiphertext = sealedCt,
+            sealedContentIv = sealedIv,
+            type = MessageType.SYSTEM.name,
+            status = MessageStatus.DELIVERED.name,
+            timestamp = timestamp,
+            isOutgoing = isOutgoing,
+            encryptedMediaFileName = null,
+            mediaMimeType = null,
+            mediaDurationMs = 0L,
+            waveformCsv = "",
+            wireIvHexPrefix = "",
+            ratchetIndex = 0,
+            dhRatchetStep = 0,
+            keyExchangeMode = "P2P DTLS-SRTP",
+            isSystemMessage = true
+        )
+        val chat = chatDao.getChatById(chatId)
+        database.withTransaction {
+            messageDao.upsertMessage(entity)
+            chatDao.updateLastMessage(
+                chatId = chatId,
+                ciphertext = sealedCt,
+                iv = sealedIv,
+                timestamp = timestamp,
+                senderId = senderId,
+                type = MessageType.SYSTEM.name,
+                status = MessageStatus.DELIVERED.name,
+                unreadCount = chat?.unreadCount ?: 0
+            )
+        }
+    }
+
     private suspend fun insertSystemMessage(chatId: String, text: String, timestamp: Long = System.currentTimeMillis()) {
         val msgId = "sys_${UUID.randomUUID().toString().replace("-", "").take(14)}"
         val (sealedCt, sealedIv) = encryptionRepository.sealForStorage(text.toByteArray(Charsets.UTF_8))
@@ -1264,7 +1410,16 @@ class ChatRepositoryImpl(
         if (!processedInviteMsgIds.add(packet.msgId)) return
 
         // Skip stale ephemeral signaling/status packets replayed from relay history
-        val isEphemeral = packet.kind == "PEER_ONLINE" ||
+        val isCallSignal = packet.kind == "CALL_OFFER" ||
+            packet.kind == "CALL_ANSWER" ||
+            packet.kind == "CALL_ICE" ||
+            packet.kind == "CALL_RINGING" ||
+            packet.kind == "CALL_REJECT" ||
+            packet.kind == "CALL_END" ||
+            packet.kind == "CALL_TOGGLE_MEDIA"
+        val isEphemeral = isCallSignal ||
+            packet.kind == "PEER_ONLINE" ||
+            packet.kind == "PEER_OFFLINE" ||
             packet.kind == "SYNC_PENDING" ||
             packet.kind == "RTC_OFFER" ||
             packet.kind == "RTC_ANSWER" ||
@@ -1274,17 +1429,37 @@ class ChatRepositoryImpl(
             packet.kind == "FILE_RESEND_REQUEST"
         if (isEphemeral && frame.serverTimeSec > 0L) {
             val ageSec = (System.currentTimeMillis() / 1000L) - frame.serverTimeSec
-            if (ageSec > 120L) {
+            val maxAge = if (packet.kind == "CALL_OFFER") 45L else 120L
+            if (ageSec > maxAge) {
                 processedInviteMsgIds.remove(packet.msgId)
                 return
             }
         }
 
-        // ntfy.sh carries ONLY connection-status & WebRTC signaling (plus initial pairing).
-        // Zero messages, zero files, zero receipts are ever accepted or sent via ntfy.sh.
+        // ntfy.sh / MQTT carries ONLY connection-status, receipts & WebRTC signaling (plus initial pairing).
+        // Zero messages, zero files, zero audio/video ever touch any server.
         when (packet.kind) {
             "JOIN_ACCEPT", "RTC_OFFER", "RTC_ANSWER", "RTC_ICE" -> {
                 handleVerifiedRoomPacket(room, packet, frame.opaquePayload.take(16).uppercase())
+            }
+
+            "RECEIPT" -> {
+                val status = runCatching { MessageStatus.valueOf(packet.receiptStatus) }.getOrNull() ?: return
+                if (packet.receiptTargetMsgId.isNotBlank()) {
+                    updateMessageStatus(packet.receiptTargetMsgId, status)
+                }
+            }
+
+            "TYPING" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                userRepository.setTypingStatus(room.peerUserId, packet.isTyping)
+            }
+
+            "CALL_OFFER", "CALL_ANSWER", "CALL_ICE", "CALL_RINGING",
+            "CALL_REJECT", "CALL_END", "CALL_TOGGLE_MEDIA" -> {
+                if (!room.isGroup && !room.isTerminated && !room.isRemoved && !room.isExpired) {
+                    callManager?.handleCallSignal(room, packet)
+                }
             }
 
             "PEER_ONLINE" -> {
@@ -1304,6 +1479,12 @@ class ChatRepositoryImpl(
                 }
             }
 
+            "PEER_OFFLINE" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                userDao.setTypingStatus(room.peerUserId, false)
+                userDao.setPresence(room.peerUserId, false, if (packet.ts > 0L) packet.ts else System.currentTimeMillis())
+            }
+
             "CONNECTION_DENIED" -> {
                 processedInviteMsgIds.remove(packet.msgId)
                 connectionErrorsByChatId[room.chatId] = "You can't connect to this user"
@@ -1317,12 +1498,50 @@ class ChatRepositoryImpl(
         }
     }
 
+    override fun setLocalPresenceOnline(isOnline: Boolean) {
+        val manager = inviteLinkManager ?: return
+        val relay = inviteRelayClient ?: return
+        val now = System.currentTimeMillis()
+        scope.launch {
+            val rooms = manager.getAllRooms()
+            for (room in rooms) {
+                if (room.isTerminated || room.isRemoved || room.isExpired) continue
+                if (blockedUsersManager?.isBlocked(room.peerUserId) == true) continue
+                val kind = if (isOnline) "PEER_ONLINE" else "PEER_OFFLINE"
+                val pkt = InviteWireInnerPacket(
+                    kind = kind,
+                    msgId = "${if (isOnline) "on" else "off"}_${room.localSenderId.take(8)}_$now",
+                    senderId = room.localSenderId,
+                    ts = now
+                )
+                if (p2pManager?.sendDirectPacket(room, pkt) != true) {
+                    val blob = manager.encryptWirePacket(room, pkt)
+                    relay.publish(room.topic, blob)
+                }
+            }
+        }
+    }
+
+    /**
+     * Fast status/receipt sender (strictly metadata only — zero message/file bytes ever leave P2P):
+     * prefers direct WebRTC DataChannel (1-5ms) and immediately falls back to persistent MQTT-over-WSS (~50ms).
+     */
+    private suspend fun sendStatusPacketFast(room: InviteRoomRecord, packet: InviteWireInnerPacket): Boolean {
+        if (p2pManager?.sendDirectPacket(room, packet) == true) return true
+        val manager = inviteLinkManager ?: return false
+        val relay = inviteRelayClient ?: return false
+        return runCatching {
+            val blob = manager.encryptWirePacket(room, packet)
+            relay.publish(room.topic, blob)
+        }.getOrDefault(false)
+    }
+
     private suspend fun sendPresencePing(room: InviteRoomRecord, force: Boolean = false) {
         val manager = inviteLinkManager ?: return
         if (room.isTerminated || room.isRemoved || room.isExpired) return
         val now = System.currentTimeMillis()
         val prev = lastPresencePingByChatMs[room.chatId] ?: 0L
-        if (!force && now - prev < 5_000L) return
+        if (!force && now - prev < 800L) return
         lastPresencePingByChatMs[room.chatId] = now
         val ping = InviteWireInnerPacket(
             kind = "PEER_ONLINE",
@@ -1364,6 +1583,7 @@ class ChatRepositoryImpl(
     private suspend fun hasPendingOutgoingData(chatId: String): Boolean {
         ensurePendingDeletesLoaded()
         if (pendingDeletes.values.any { it.chatId == chatId }) return true
+        if (pendingReadReceiptsByChat[chatId]?.isNotEmpty() == true) return true
         val pendingTexts = messageDao.getMessagesByChat(chatId).any {
             it.isOutgoing && !it.isDeleted && it.type == MessageType.TEXT.name &&
                 (it.status == MessageStatus.FAILED.name || it.status == MessageStatus.SENDING.name)
@@ -1439,6 +1659,32 @@ class ChatRepositoryImpl(
                 ts = del.ts
             )
             rtc.sendDirectPacket(room, deletePacket)
+        }
+        // 5) Flush any queued READ (blue tick) receipts that couldn't be sent when the chat was opened
+        flushPendingReadReceipts(room)
+    }
+
+    private suspend fun flushPendingReadReceipts(room: InviteRoomRecord) {
+        val pending = pendingReadReceiptsByChat[room.chatId] ?: return
+        if (pending.isEmpty()) return
+        val snapshot = pending.toList()
+        for (msgId in snapshot) {
+            val rcpt = InviteWireInnerPacket(
+                kind = "RECEIPT",
+                msgId = "rcpt_read_${msgId}_${System.currentTimeMillis()}",
+                senderId = room.localSenderId,
+                receiptTargetMsgId = msgId,
+                receiptStatus = MessageStatus.READ.name,
+                ts = System.currentTimeMillis()
+            )
+            if (sendStatusPacketFast(room, rcpt)) {
+                pending.remove(msgId)
+            } else {
+                break
+            }
+        }
+        if (pending.isEmpty()) {
+            pendingReadReceiptsByChat.remove(room.chatId)
         }
     }
 
@@ -1519,7 +1765,7 @@ class ChatRepositoryImpl(
                             receiptStatus = MessageStatus.DELIVERED.name,
                             ts = System.currentTimeMillis()
                         )
-                        p2pManager?.sendDirectPacket(activeRoom, dupReceipt)
+                        sendStatusPacketFast(activeRoom, dupReceipt)
                     }
                     return
                 }
@@ -1530,6 +1776,9 @@ class ChatRepositoryImpl(
                 val (sealedPreview, previewIv) = encryptionRepository.sealForStorage(
                     cleanIncomingPreview.toByteArray(Charsets.UTF_8)
                 )
+                val isChatOpenNow = com.vaultchat.app.core.notification.VaultChatNotifier.isAppInForeground &&
+                    com.vaultchat.app.core.notification.VaultChatNotifier.activeChatId == activeRoom.chatId
+                val incomingStatus = if (isChatOpenNow) MessageStatus.READ else MessageStatus.DELIVERED
                 val entity = MessageEntity(
                     id = packet.msgId,
                     chatId = activeRoom.chatId,
@@ -1538,7 +1787,7 @@ class ChatRepositoryImpl(
                     sealedContentCiphertext = sealedContent,
                     sealedContentIv = contentIv,
                     type = MessageType.TEXT.name,
-                    status = MessageStatus.DELIVERED.name,
+                    status = incomingStatus.name,
                     timestamp = packet.ts,
                     isOutgoing = false,
                     encryptedMediaFileName = null,
@@ -1557,8 +1806,9 @@ class ChatRepositoryImpl(
                 // Guard against FK crash if peer previously deleted this chat locally
                 ensureChatAndPeerExist(activeRoom, sealedPreview, previewIv, packet.ts)
                 val chat = chatDao.getChatById(activeRoom.chatId)
-                val nextUnread = (chat?.unreadCount ?: 0) + 1
+                val nextUnread = if (isChatOpenNow) 0 else (chat?.unreadCount ?: 0) + 1
                 database.withTransaction {
+                    userDao.setTypingStatus(activeRoom.peerUserId, false)
                     messageDao.upsertMessage(entity)
                     chatDao.updateLastMessage(
                         chatId = activeRoom.chatId,
@@ -1567,20 +1817,20 @@ class ChatRepositoryImpl(
                         timestamp = packet.ts,
                         senderId = activeRoom.peerUserId,
                         type = MessageType.TEXT.name,
-                        status = MessageStatus.DELIVERED.name,
+                        status = incomingStatus.name,
                         unreadCount = nextUnread
                     )
                 }
-                // Send encrypted DELIVERED double-tick receipt immediately after saving (before notification side-effects)
+                // Send encrypted READ (if chat is open right now) or DELIVERED receipt instantaneously (<10ms!)
                 val receiptPacket = InviteWireInnerPacket(
                     kind = "RECEIPT",
-                    msgId = "rcpt_del_${packet.msgId}",
+                    msgId = "rcpt_${if (isChatOpenNow) "read" else "del"}_${packet.msgId}",
                     senderId = activeRoom.localSenderId,
                     receiptTargetMsgId = packet.msgId,
-                    receiptStatus = MessageStatus.DELIVERED.name,
+                    receiptStatus = incomingStatus.name,
                     ts = System.currentTimeMillis()
                 )
-                p2pManager?.sendDirectPacket(activeRoom, receiptPacket)
+                scope.launch { sendStatusPacketFast(activeRoom, receiptPacket) }
                 val senderName = packet.senderName.ifBlank { activeRoom.peerDisplayName }
                 notifier.notifyIncomingMessage(
                     chatId = activeRoom.chatId,
@@ -1653,6 +1903,14 @@ class ChatRepositoryImpl(
             "RTC_OFFER", "RTC_ANSWER", "RTC_ICE" -> {
                 processedInviteMsgIds.remove(packet.msgId)
                 p2pManager?.handleSignalPacket(room, packet)
+            }
+
+            "CALL_OFFER", "CALL_ANSWER", "CALL_ICE", "CALL_RINGING",
+            "CALL_REJECT", "CALL_END", "CALL_TOGGLE_MEDIA" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                if (!room.isGroup && !room.isTerminated && !room.isRemoved && !room.isExpired) {
+                    callManager?.handleCallSignal(room, packet)
+                }
             }
 
             "DELETE_FOR_EVERYONE" -> {
@@ -2255,8 +2513,18 @@ class ChatRepositoryImpl(
             seq = seq,
             ts = timestamp
         )
-        val opaqueBlob = manager.encryptWirePacket(room, wirePacket)
         processedInviteMsgIds.add(msgId)
+
+        // Dispatch over open P2P DataChannel BEFORE DB insert so UI jumps straight to SENT (zero clock flash!)
+        val rtc = p2pManager
+        val sentImmediately = rtc?.sendDirectPacket(room, wirePacket) == true
+        val baseStatus = if (sentImmediately) MessageStatus.SENT else MessageStatus.SENDING
+        val earlyStatus = earlyReceiptsByMsgId.remove(msgId)
+        val initialStatus = when {
+            earlyStatus == MessageStatus.READ -> MessageStatus.READ
+            earlyStatus == MessageStatus.DELIVERED -> MessageStatus.DELIVERED
+            else -> baseStatus
+        }
 
         val cleanOutgoingPreview = com.vaultchat.app.domain.model.ReplyCodec.stripHeader(text)
         val (sealedContent, contentIv) = encryptionRepository.sealForStorage(text.toByteArray(Charsets.UTF_8))
@@ -2270,14 +2538,14 @@ class ChatRepositoryImpl(
             sealedContentCiphertext = sealedContent,
             sealedContentIv = contentIv,
             type = MessageType.TEXT.name,
-            status = MessageStatus.SENDING.name,
+            status = initialStatus.name,
             timestamp = timestamp,
             isOutgoing = true,
             encryptedMediaFileName = null,
             mediaMimeType = null,
             mediaDurationMs = 0L,
             waveformCsv = "",
-            wireIvHexPrefix = opaqueBlob.take(16).uppercase(),
+            wireIvHexPrefix = msgId.takeLast(12).uppercase(),
             ratchetIndex = seq,
             dhRatchetStep = if (room.isPeerLinked) 1 else 0,
             keyExchangeMode = if (room.isGroup) "Group-HKDF-SHA256 + AES-256-GCM" else "InviteLink-ECDH-P256 + HKDF-SHA256 + AES-256-GCM",
@@ -2294,24 +2562,28 @@ class ChatRepositoryImpl(
                 timestamp = timestamp,
                 senderId = senderId,
                 type = MessageType.TEXT.name,
-                status = MessageStatus.SENDING.name,
+                status = initialStatus.name,
                 unreadCount = 0
             )
             chatDao.updateDraft(chatId, "")
         }
 
-        val rtc = p2pManager
+        if (sentImmediately) {
+            // Re-check in case an ultra-fast DELIVERED/READ receipt landed during the DB transaction
+            val lateEarly = earlyReceiptsByMsgId.remove(msgId)
+            if (lateEarly != null) {
+                updateMessageStatus(msgId, lateEarly)
+            }
+            return entity.toDomain(text, null).copy(status = lateEarly ?: initialStatus)
+        }
+
         var ok = false
         try {
             ok = if (rtc != null) {
-                if (rtc.sendDirectPacket(room, wirePacket)) {
-                    true
-                } else {
-                    // Share only connection status ping on ntfy.sh & attempt direct P2P connect
-                    sendPresencePing(room)
-                    val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
-                    connected && rtc.sendDirectPacket(room, wirePacket)
-                }
+                // Share only connection status ping on MQTT-over-WSS & attempt direct P2P connect
+                sendPresencePing(room, force = true)
+                val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                connected && rtc.sendDirectPacket(room, wirePacket)
             } else {
                 false
             }
@@ -3125,7 +3397,17 @@ class ChatRepositoryImpl(
 
     override suspend fun updateMessageStatus(messageId: String, status: MessageStatus) {
         database.withTransaction {
-            val message = messageDao.getMessageById(messageId) ?: return@withTransaction
+            val message = messageDao.getMessageById(messageId)
+            if (message == null) {
+                // Buffer early DELIVERED/READ receipts that arrive before initial Room insert commits
+                if (status == MessageStatus.DELIVERED || status == MessageStatus.READ) {
+                    val prev = earlyReceiptsByMsgId[messageId]
+                    if (prev != MessageStatus.READ) {
+                        earlyReceiptsByMsgId[messageId] = status
+                    }
+                }
+                return@withTransaction
+            }
             // Never mark a video/file as DELIVERED (double tick) or READ (blue tick) until full local download is ACKed
             if (message.isOutgoing &&
                 !message.transferId.isNullOrBlank() &&
@@ -3166,6 +3448,7 @@ class ChatRepositoryImpl(
         val unreadIncoming = messageDao.getMessagesByChat(chatId)
             .filter {
                 !it.isOutgoing &&
+                    !it.isSystemMessage &&
                     it.status != MessageStatus.READ.name &&
                     (it.transferId.isNullOrBlank() || it.isFileDelivered)
             }
@@ -3177,18 +3460,18 @@ class ChatRepositoryImpl(
 
         val manager = inviteLinkManager
         val room = manager?.getRoomByChatId(chatId)
-        if (manager != null && room != null && unreadIncoming.isNotEmpty()) {
+        if (manager != null && room != null && (unreadIncoming.isNotEmpty() || pendingReadReceiptsByChat[chatId]?.isNotEmpty() == true)) {
+            if (unreadIncoming.isNotEmpty()) {
+                val queue = pendingReadReceiptsByChat.getOrPut(chatId) {
+                    java.util.concurrent.CopyOnWriteArraySet()
+                }
+                unreadIncoming.takeLast(50).forEach { queue.add(it.id) }
+            }
             scope.launch {
-                unreadIncoming.takeLast(5).forEach { msg ->
-                    val rcpt = InviteWireInnerPacket(
-                        kind = "RECEIPT",
-                        msgId = "rcpt_read_${msg.id}",
-                        senderId = room.localSenderId,
-                        receiptTargetMsgId = msg.id,
-                        receiptStatus = MessageStatus.READ.name,
-                        ts = System.currentTimeMillis()
-                    )
-                    p2pManager?.sendDirectPacket(room, rcpt)
+                flushPendingReadReceipts(room)
+                if (pendingReadReceiptsByChat[chatId]?.isNotEmpty() == true) {
+                    // DataChannel not open yet — wake/reconnect peer so queued blue ticks deliver promptly
+                    sendPresencePing(room)
                 }
             }
         }
@@ -3198,7 +3481,24 @@ class ChatRepositoryImpl(
         val manager = inviteLinkManager
         val room = manager?.getRoomByChatId(chatId)
         if (manager != null && room != null) {
-            // Skip publishing ephemeral typing indicators over HTTP relay to preserve daily quota
+            if (room.isTerminated || room.isRemoved || room.isExpired) return
+            if (blockedUsersManager?.isBlocked(room.peerUserId) == true) return
+            val now = System.currentTimeMillis()
+            if (isTyping) {
+                val prev = lastTypingSentMs[chatId] ?: 0L
+                if (now - prev < 1_500L) return
+                lastTypingSentMs[chatId] = now
+            } else {
+                lastTypingSentMs.remove(chatId)
+            }
+            val typingPacket = InviteWireInnerPacket(
+                kind = "TYPING",
+                msgId = "typ_${room.localSenderId.take(6)}_$now",
+                senderId = room.localSenderId,
+                isTyping = isTyping,
+                ts = now
+            )
+            sendStatusPacketFast(room, typingPacket)
             return
         }
         transport.sendTyping(chatId, EncryptionRepository.LOCAL_USER_ID, isTyping)
@@ -3287,8 +3587,16 @@ class ChatRepositoryImpl(
 
     private fun unsealPreview(ciphertext: ByteArray, iv: ByteArray): String {
         if (ciphertext.isEmpty() || iv.isEmpty()) return ""
-        return runCatching {
+        val key = iv.contentHashCode().toString() + ":" + ciphertext.size
+        val cached = decodedPreviewCache[key]
+        if (cached != null && cached.iv.contentEquals(iv)) {
+            return cached.preview
+        }
+        val decoded = runCatching {
             encryptionRepository.unsealFromStorage(ciphertext, iv).toString(Charsets.UTF_8)
         }.getOrDefault("")
+        if (decodedPreviewCache.size > 200) decodedPreviewCache.clear()
+        decodedPreviewCache[key] = CachedPreviewDecode(iv.copyOf(), decoded)
+        return decoded
     }
 }

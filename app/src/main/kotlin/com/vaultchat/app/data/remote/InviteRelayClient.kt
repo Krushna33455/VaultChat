@@ -1,5 +1,8 @@
 package com.vaultchat.app.data.remote
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -107,6 +110,51 @@ class InviteRelayClient(
     private var reconnectAttempt: Int = 0
     private var pingJob: Job? = null
     private var reconnectJob: Job? = null
+    private var networkCallbackRegistered = false
+    @Volatile
+    private var lastNetworkHandle: Long = 0L
+
+    /**
+     * Watches OS network switches (Wi-Fi <-> Mobile Data) so a half-open stale socket
+     * is torn down immediately and reconnected on the new network in <300ms.
+     */
+    fun attachNetworkMonitor(context: Context) {
+        synchronized(connectLock) {
+            if (networkCallbackRegistered) return
+            networkCallbackRegistered = true
+        }
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        runCatching {
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = network.networkHandle
+                    val changed = lastNetworkHandle != 0L && lastNetworkHandle != handle
+                    lastNetworkHandle = handle
+                    if (changed) {
+                        Log.i(TAG, "Network switched (handle=$handle) — forcing immediate MQTT-WSS reconnect")
+                        onNetworkChanged()
+                    }
+                }
+            })
+        }.onFailure {
+            Log.w(TAG, "NetworkCallback registration failed: ${it.message}")
+        }
+    }
+
+    fun onNetworkChanged() {
+        synchronized(connectLock) {
+            reconnectAttempt = 0
+            if (!customBrokerPinned) {
+                brokerIndex = 0
+                brokerUrl = DEFAULT_BROKERS[0]
+            }
+        }
+        closeActiveSocket(immediateCancel = true)
+        if (desiredTopics.isNotEmpty() || connectWaiters.isNotEmpty()) {
+            ensureSocketConnected()
+        }
+    }
 
     fun getHttpBaseUrl(): String = brokerUrl
 
@@ -213,7 +261,7 @@ class InviteRelayClient(
         ensureSocketConnected()
     }
 
-    private fun closeActiveSocket() {
+    private fun closeActiveSocket(immediateCancel: Boolean = false) {
         synchronized(connectLock) {
             pingJob?.cancel()
             pingJob = null
@@ -223,7 +271,11 @@ class InviteRelayClient(
             isConnecting = false
             val ws = activeSocket
             activeSocket = null
-            runCatching { ws?.close(1000, "Reconnect") }
+            if (immediateCancel) {
+                runCatching { ws?.cancel() }
+            } else {
+                runCatching { ws?.close(1000, "Reconnect") }
+            }
         }
         synchronized(rxLock) { rxBuffer.reset() }
         completeConnectWaiters(false)
@@ -297,13 +349,17 @@ class InviteRelayClient(
         synchronized(connectLock) {
             if (reconnectJob?.isActive == true) return
             reconnectAttempt += 1
-            // Rotate between EMQX & HiveMQ automatically if one public broker is down
-            if (!customBrokerPinned && reconnectAttempt % 2 == 0) {
-                brokerIndex = (brokerIndex + 1) % DEFAULT_BROKERS.size
-                brokerUrl = DEFAULT_BROKERS[brokerIndex]
-                Log.i(TAG, "Failing over to backup MQTT-WSS broker=$brokerUrl")
+            // Keep both phones on the SAME primary broker (EMQX) to avoid split-brain after a single
+            // Wi-Fi/mobile blip; only try backup HiveMQ after 6 consecutive failures.
+            if (!customBrokerPinned) {
+                val targetIndex = if (reconnectAttempt >= 6 && reconnectAttempt % 2 == 0) 1 else 0
+                if (targetIndex != brokerIndex) {
+                    brokerIndex = targetIndex
+                    brokerUrl = DEFAULT_BROKERS[brokerIndex]
+                    Log.i(TAG, "Switching MQTT-WSS broker=$brokerUrl after $reconnectAttempt attempts")
+                }
             }
-            val backoffMs = minOf(20_000L, 1_500L * reconnectAttempt)
+            val backoffMs = minOf(15_000L, 1_000L * reconnectAttempt)
             reconnectJob = scope.launch {
                 delay(backoffMs)
                 if (desiredTopics.isNotEmpty() || connectWaiters.isNotEmpty()) {

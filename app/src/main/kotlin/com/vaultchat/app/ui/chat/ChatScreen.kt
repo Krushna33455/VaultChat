@@ -122,6 +122,7 @@ fun ChatScreen(
     viewModel: ChatViewModel,
     targetMessageId: String? = null,
     onTargetMessageConsumed: () -> Unit = {},
+    onStartCall: (isVideo: Boolean) -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -191,6 +192,61 @@ fun ChatScreen(
         voiceRecorderHolder.value ?: VoiceNoteRecorder(context).also { voiceRecorderHolder.value = it }
     DisposableEffect(Unit) {
         onDispose { voiceRecorderHolder.value?.stopAndDiscard() }
+    }
+
+    var pendingCallIsVideo by remember { mutableStateOf(false) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true
+        val camGranted = results[Manifest.permission.CAMERA] == true
+        if (!micGranted) {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Microphone permission is required for calls")
+            }
+        } else if (pendingCallIsVideo && !camGranted) {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Camera permission is required for video calls")
+            }
+        } else {
+            onStartCall(pendingCallIsVideo)
+        }
+    }
+
+    fun requestAndStartCall(isVideo: Boolean) {
+        val room = viewModel.getInviteRoom()
+        if (room == null) {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Connect with this user first to start a P2P call")
+            }
+            return
+        }
+        if (room.isGroup) {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Encrypted P2P calls are available in 1-to-1 chats")
+            }
+            return
+        }
+        if (room.isTerminated || room.isRemoved || room.isExpired) {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("This room is closed")
+            }
+            return
+        }
+        pendingCallIsVideo = isVideo
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (isVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.CAMERA)
+            }
+        }
+        if (needed.isEmpty()) {
+            onStartCall(isVideo)
+        } else {
+            callPermissionLauncher.launch(needed.toTypedArray())
+        }
     }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
@@ -280,8 +336,15 @@ fun ChatScreen(
     }
 
     val deliveredFilesCount = remember(state.messages) { state.messages.count { it.isFileDelivered } }
-    LaunchedEffect(deliveredFilesCount) {
-        if (deliveredFilesCount > 0) {
+    val unreadIncomingCount = remember(state.messages) {
+        state.messages.count {
+            !it.isOutgoing &&
+                !it.isSystemMessage &&
+                it.status != com.vaultchat.app.domain.model.MessageStatus.READ
+        }
+    }
+    LaunchedEffect(deliveredFilesCount, unreadIncomingCount) {
+        if (deliveredFilesCount > 0 || unreadIncomingCount > 0) {
             viewModel.onMarkReadIfVisible()
         }
     }
@@ -418,9 +481,10 @@ fun ChatScreen(
                         }
                         IconButton(onClick = { showForwardSheet = true }) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Forward,
+                                imageVector = Icons.AutoMirrored.Rounded.Reply,
                                 contentDescription = "Forward selected",
-                                tint = Color.White
+                                tint = Color.White,
+                                modifier = Modifier.graphicsLayer { scaleX = -1f }
                             )
                         }
                         IconButton(onClick = { showMultiDeleteDialog = true }) {
@@ -498,7 +562,7 @@ fun ChatScreen(
                 },
                 actions = {
                     IconButton(
-                        onClick = { viewModel.onOpenSecuritySheet() },
+                        onClick = { requestAndStartCall(isVideo = true) },
                         modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
@@ -508,7 +572,7 @@ fun ChatScreen(
                         )
                     }
                     IconButton(
-                        onClick = { viewModel.onOpenSecuritySheet() },
+                        onClick = { requestAndStartCall(isVideo = false) },
                         modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
@@ -1051,10 +1115,12 @@ fun ChatScreen(
                                     }
                                 }
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Forward,
-                                    contentDescription = "Send",
+                                    imageVector = Icons.AutoMirrored.Rounded.Reply,
+                                    contentDescription = "Forward",
                                     tint = colors.accentGreen,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .graphicsLayer { scaleX = -1f }
                                 )
                             }
                         }
