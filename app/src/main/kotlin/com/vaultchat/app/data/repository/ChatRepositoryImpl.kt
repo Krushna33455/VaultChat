@@ -155,6 +155,7 @@ class ChatRepositoryImpl(
                     reason: String
                 ) {
                     val label = if (isVideo) "Video call" else "Voice call"
+                    val now = System.currentTimeMillis()
                     val summary = if (wasConnected && durationSec > 0L) {
                         val mins = durationSec / 60L
                         val secs = durationSec % 60L
@@ -168,8 +169,16 @@ class ChatRepositoryImpl(
                         isOutgoing = !wasIncoming,
                         senderId = if (!wasIncoming) EncryptionRepository.LOCAL_USER_ID else room.peerUserId,
                         recipientId = if (!wasIncoming) room.peerUserId else EncryptionRepository.LOCAL_USER_ID,
-                        timestamp = System.currentTimeMillis()
+                        timestamp = now
                     )
+                    if (wasIncoming && !wasConnected && reason.contains("Missed", ignoreCase = true)) {
+                        notifier.notifyMissedCall(room.chatId, room.peerDisplayName, isVideo, now)
+                    }
+                    if (!wasIncoming && !wasConnected &&
+                        (reason == "User offline" || reason == "No answer" || reason == "Cancelled")
+                    ) {
+                        queueAndSendMissedCall(room, isVideo, now)
+                    }
                 }
             }
         )
@@ -189,6 +198,145 @@ class ChatRepositoryImpl(
     }
     @Volatile
     private var pendingDeletesLoaded = false
+
+    private data class PendingMissedCallEntry(
+        val chatId: String,
+        val callId: String,
+        val isVideo: Boolean,
+        val ts: Long
+    )
+    private val pendingMissedCallLock = Any()
+    private val pendingMissedCalls = ConcurrentHashMap<String, PendingMissedCallEntry>()
+    private val processedMissedCallIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingMissedCallsFile: java.io.File? = appContext?.noBackupFilesDir?.let {
+        java.io.File(it, "pending_missed_calls.enc")
+    }
+    @Volatile
+    private var pendingMissedCallsLoaded = false
+
+    private fun ensurePendingMissedCallsLoaded() {
+        if (pendingMissedCallsLoaded) return
+        synchronized(pendingMissedCallLock) {
+            if (pendingMissedCallsLoaded) return
+            pendingMissedCallsLoaded = true
+            val file = pendingMissedCallsFile ?: return
+            if (!file.exists()) return
+            runCatching {
+                val raw = file.readBytes()
+                if (raw.size <= 4) return
+                val din = java.io.DataInputStream(java.io.ByteArrayInputStream(raw))
+                val ivLen = din.readInt()
+                val iv = ByteArray(ivLen).also { din.readFully(it) }
+                val ctLen = din.readInt()
+                val ct = ByteArray(ctLen).also { din.readFully(it) }
+                val text = encryptionRepository.unsealFromStorage(ct, iv).toString(Charsets.UTF_8)
+                text.lineSequence().filter { it.isNotBlank() }.forEach { line ->
+                    val parts = line.split("|", limit = 4)
+                    if (parts.size == 4) {
+                        val ts = parts[3].toLongOrNull() ?: return@forEach
+                        val entry = PendingMissedCallEntry(
+                            chatId = parts[0],
+                            callId = parts[1],
+                            isVideo = parts[2] == "1",
+                            ts = ts
+                        )
+                        pendingMissedCalls[entry.callId] = entry
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistPendingMissedCalls() {
+        val file = pendingMissedCallsFile ?: return
+        synchronized(pendingMissedCallLock) {
+            runCatching {
+                val payload = pendingMissedCalls.values.joinToString("\n") { e ->
+                    "${e.chatId}|${e.callId}|${if (e.isVideo) "1" else "0"}|${e.ts}"
+                }
+                if (payload.isEmpty()) {
+                    file.delete()
+                    return@runCatching
+                }
+                val (ct, iv) = encryptionRepository.sealForStorage(payload.toByteArray(Charsets.UTF_8))
+                val baos = java.io.ByteArrayOutputStream()
+                val dout = java.io.DataOutputStream(baos)
+                dout.writeInt(iv.size); dout.write(iv)
+                dout.writeInt(ct.size); dout.write(ct)
+                dout.flush()
+                file.writeBytes(baos.toByteArray())
+            }
+        }
+    }
+
+    private suspend fun queueAndSendMissedCall(room: InviteRoomRecord, isVideo: Boolean, ts: Long) {
+        ensurePendingMissedCallsLoaded()
+        val callId = "mc_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val entry = PendingMissedCallEntry(room.chatId, callId, isVideo, ts)
+        pendingMissedCalls[callId] = entry
+        persistPendingMissedCalls()
+        val pkt = InviteWireInnerPacket(
+            kind = "CALL_MISSED",
+            msgId = "cm_$callId",
+            senderId = room.localSenderId,
+            senderName = room.localDisplayName,
+            mediaType = if (isVideo) "VIDEO" else "VOICE",
+            sessionNonce = callId,
+            ts = ts
+        )
+        sendStatusPacketFast(room, pkt)
+    }
+
+    private suspend fun flushPendingMissedCalls(room: InviteRoomRecord) {
+        ensurePendingMissedCallsLoaded()
+        val cutoff = System.currentTimeMillis() - 7L * 24L * 3600_000L
+        var dirty = false
+        for (entry in pendingMissedCalls.values.filter { it.chatId == room.chatId }) {
+            if (entry.ts < cutoff) {
+                pendingMissedCalls.remove(entry.callId)
+                dirty = true
+                continue
+            }
+            val pkt = InviteWireInnerPacket(
+                kind = "CALL_MISSED",
+                msgId = "cm_${entry.callId}_${System.currentTimeMillis()}",
+                senderId = room.localSenderId,
+                senderName = room.localDisplayName,
+                mediaType = if (entry.isVideo) "VIDEO" else "VOICE",
+                sessionNonce = entry.callId,
+                ts = entry.ts
+            )
+            sendStatusPacketFast(room, pkt)
+        }
+        if (dirty) persistPendingMissedCalls()
+    }
+
+    private suspend fun handleIncomingMissedCall(room: InviteRoomRecord, packet: InviteWireInnerPacket) {
+        val callId = packet.sessionNonce.ifBlank { packet.msgId }
+        if (processedMissedCallIds.add(callId)) {
+            val isVideo = packet.mediaType.equals("VIDEO", ignoreCase = true)
+            val label = if (isVideo) "Video call • No answer" else "Voice call • No answer"
+            val ts = if (packet.ts > 0L) packet.ts else System.currentTimeMillis()
+            insertCallLogMessage(
+                chatId = room.chatId,
+                text = label,
+                isOutgoing = false,
+                senderId = room.peerUserId,
+                recipientId = EncryptionRepository.LOCAL_USER_ID,
+                timestamp = ts
+            )
+            val callerName = packet.senderName.ifBlank { room.peerDisplayName }
+            notifier.notifyMissedCall(room.chatId, callerName, isVideo, ts)
+        }
+        val ack = InviteWireInnerPacket(
+            kind = "CALL_MISSED_ACK",
+            msgId = "cma_$callId",
+            senderId = room.localSenderId,
+            sessionNonce = callId,
+            ts = System.currentTimeMillis()
+        )
+        sendStatusPacketFast(room, ack)
+    }
 
     private fun ensurePendingDeletesLoaded() {
         if (pendingDeletesLoaded) return
@@ -1462,10 +1610,26 @@ class ChatRepositoryImpl(
                 }
             }
 
+            "CALL_MISSED" -> {
+                if (!room.isGroup && !room.isTerminated && !room.isRemoved && !room.isExpired) {
+                    handleIncomingMissedCall(room, packet)
+                }
+            }
+
+            "CALL_MISSED_ACK" -> {
+                if (packet.sessionNonce.isNotBlank()) {
+                    ensurePendingMissedCallsLoaded()
+                    if (pendingMissedCalls.remove(packet.sessionNonce) != null) {
+                        persistPendingMissedCalls()
+                    }
+                }
+            }
+
             "PEER_ONLINE" -> {
                 processedInviteMsgIds.remove(packet.msgId)
                 android.util.Log.i("VaultChatP2P", "PEER_ONLINE received chat=${room.chatId}")
                 userDao.setPresence(room.peerUserId, true, System.currentTimeMillis())
+                scope.launch { flushPendingMissedCalls(room) }
                 val rtc = p2pManager ?: return
                 if (rtc.isChannelOpen(room.chatId)) {
                     flushPendingOutgoingPackets(room)
@@ -1583,6 +1747,8 @@ class ChatRepositoryImpl(
     private suspend fun hasPendingOutgoingData(chatId: String): Boolean {
         ensurePendingDeletesLoaded()
         if (pendingDeletes.values.any { it.chatId == chatId }) return true
+        ensurePendingMissedCallsLoaded()
+        if (pendingMissedCalls.values.any { it.chatId == chatId }) return true
         if (pendingReadReceiptsByChat[chatId]?.isNotEmpty() == true) return true
         val pendingTexts = messageDao.getMessagesByChat(chatId).any {
             it.isOutgoing && !it.isDeleted && it.type == MessageType.TEXT.name &&
@@ -1662,6 +1828,8 @@ class ChatRepositoryImpl(
         }
         // 5) Flush any queued READ (blue tick) receipts that couldn't be sent when the chat was opened
         flushPendingReadReceipts(room)
+        // 6) Flush any missed-call notifications queued while the peer was offline
+        flushPendingMissedCalls(room)
     }
 
     private suspend fun flushPendingReadReceipts(room: InviteRoomRecord) {
@@ -1910,6 +2078,23 @@ class ChatRepositoryImpl(
                 processedInviteMsgIds.remove(packet.msgId)
                 if (!room.isGroup && !room.isTerminated && !room.isRemoved && !room.isExpired) {
                     callManager?.handleCallSignal(room, packet)
+                }
+            }
+
+            "CALL_MISSED" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                if (!room.isGroup && !room.isTerminated && !room.isRemoved && !room.isExpired) {
+                    handleIncomingMissedCall(room, packet)
+                }
+            }
+
+            "CALL_MISSED_ACK" -> {
+                processedInviteMsgIds.remove(packet.msgId)
+                if (packet.sessionNonce.isNotBlank()) {
+                    ensurePendingMissedCallsLoaded()
+                    if (pendingMissedCalls.remove(packet.sessionNonce) != null) {
+                        persistPendingMissedCalls()
+                    }
                 }
             }
 

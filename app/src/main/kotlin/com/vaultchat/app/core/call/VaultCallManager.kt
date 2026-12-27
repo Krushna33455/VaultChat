@@ -147,7 +147,9 @@ class VaultCallManager(
     )
 
     private var iceFlushJob: Job? = null
+    private var offlineCheckJob: Job? = null
     private var ringTimeoutJob: Job? = null
+    @Volatile private var peerRingingAcked: Boolean = false
     private var durationJob: Job? = null
     private var reconnectTimeoutJob: Job? = null
     private var autoDismissJob: Job? = null
@@ -170,6 +172,7 @@ class VaultCallManager(
     private companion object {
         const val TAG = "VaultCall"
         const val MAX_SIGNAL_CHUNK_CHARS = 1_800
+        const val OFFLINE_DETECT_MS = 8_000L
         const val RING_TIMEOUT_MS = 45_000L
         const val RECONNECT_TIMEOUT_MS = 6_000L
         const val MAX_OFFER_AGE_MS = 45_000L
@@ -328,11 +331,14 @@ class VaultCallManager(
             callId = callId,
             isVideo = isVideo,
             isIncoming = false,
+            isPeerRinging = false,
             isSpeakerOn = false,
             isCameraOff = !isVideo,
             isFrontCamera = true
         )
 
+        peerRingingAcked = false
+        startOfflineCheckTimeout(room, callId)
         startRingTimeout()
         rtcExecutor.execute {
             configureAudioForCall(speakerOn = false)
@@ -568,6 +574,8 @@ class VaultCallManager(
                     return
                 }
                 remoteFingerprint = remoteFp
+                peerRingingAcked = true
+                offlineCheckJob?.cancel()
                 stopRingbackTone()
                 ringTimeoutJob?.cancel()
                 _uiState.update { it.copy(phase = CallPhase.CONNECTING) }
@@ -617,7 +625,9 @@ class VaultCallManager(
 
             "CALL_RINGING" -> {
                 if (packet.sessionNonce != activeCallId) return
-                // Peer phone is actively ringing — keep OUTGOING_RINGING state
+                peerRingingAcked = true
+                offlineCheckJob?.cancel()
+                _uiState.update { it.copy(isPeerRinging = true) }
             }
 
             "CALL_REJECT" -> {
@@ -1136,6 +1146,20 @@ class VaultCallManager(
         }.getOrNull()
     }
 
+    private fun startOfflineCheckTimeout(room: InviteRoomRecord, callId: String) {
+        offlineCheckJob?.cancel()
+        offlineCheckJob = ioScope.launch {
+            delay(OFFLINE_DETECT_MS)
+            if (_uiState.value.phase == CallPhase.OUTGOING_RINGING &&
+                activeCallId == callId &&
+                !peerRingingAcked
+            ) {
+                sendSimpleSignal(room, "CALL_END", callId)
+                finishCall("User offline", dismissDelayMs = 2_000L)
+            }
+        }
+    }
+
     private fun startRingTimeout() {
         ringTimeoutJob?.cancel()
         ringTimeoutJob = ioScope.launch {
@@ -1190,6 +1214,7 @@ class VaultCallManager(
         if (alreadyEnded) return
 
         callbacks.onCancelIncomingCallAlert()
+        offlineCheckJob?.cancel()
         ringTimeoutJob?.cancel()
         durationJob?.cancel()
         reconnectTimeoutJob?.cancel()

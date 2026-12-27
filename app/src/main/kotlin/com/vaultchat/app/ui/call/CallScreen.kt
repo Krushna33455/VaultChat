@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.CallMissed
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
@@ -53,6 +54,7 @@ import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -182,7 +184,7 @@ fun CallScreen(
     }
 
     val statusText = when (state.phase) {
-        CallPhase.OUTGOING_RINGING -> "Ringing…"
+        CallPhase.OUTGOING_RINGING -> if (state.isPeerRinging) "Ringing…" else "Calling…"
         CallPhase.INCOMING_RINGING -> if (state.isVideo) "Incoming encrypted video call" else "Incoming encrypted voice call"
         CallPhase.CONNECTING -> "Securing P2P tunnel…"
         CallPhase.CONNECTED -> formatCallDuration(state.durationSec)
@@ -348,6 +350,45 @@ fun CallScreen(
                             )
                         }
                     }
+                    if (state.phase == CallPhase.ENDED || state.phase == CallPhase.RECONNECTING) {
+                        val isError = state.phase == CallPhase.ENDED
+                        val pillBg = if (isError) EndCallRed.copy(alpha = 0.24f) else Color(0xFFFFB74D).copy(alpha = 0.22f)
+                        val pillBorder = if (isError) EndCallRed.copy(alpha = 0.65f) else Color(0xFFFFB74D).copy(alpha = 0.6f)
+                        val pillTint = if (isError) Color(0xFFFF8A80) else Color(0xFFFFCC80)
+                        val pillIcon = when {
+                            state.phase == CallPhase.RECONNECTING -> Icons.Rounded.WifiOff
+                            state.endReason.contains("offline", ignoreCase = true) -> Icons.Rounded.WifiOff
+                            state.endReason.contains("dropped", ignoreCase = true) -> Icons.Rounded.WifiOff
+                            state.endReason.contains("No answer", ignoreCase = true) -> Icons.Rounded.CallMissed
+                            state.endReason.contains("Missed", ignoreCase = true) -> Icons.Rounded.CallMissed
+                            else -> Icons.Rounded.CallEnd
+                        }
+                        Spacer(modifier = Modifier.height(22.dp))
+                        Surface(
+                            color = pillBg,
+                            shape = RoundedCornerShape(24.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, pillBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = pillIcon,
+                                    contentDescription = null,
+                                    tint = pillTint,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                Text(
+                                    text = statusText,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
                     val bigCamOff = if (swapVideoStreams) state.isCameraOff else state.isPeerCameraOff
                     if (bigCamOff && state.phase == CallPhase.CONNECTED && state.isVideo) {
                         Spacer(modifier = Modifier.height(14.dp))
@@ -432,16 +473,30 @@ fun CallScreen(
                     color = Color.White,
                     textAlign = TextAlign.Center
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = statusText,
-                        fontSize = 14.5.sp,
-                        color = Color.White.copy(alpha = 0.82f)
-                    )
+                    val statusTint = when (state.phase) {
+                        CallPhase.ENDED -> Color(0xFFFF8A80)
+                        CallPhase.RECONNECTING -> Color(0xFFFFCC80)
+                        CallPhase.OUTGOING_RINGING,
+                        CallPhase.CONNECTING -> EmeraldAccent
+                        else -> Color.White.copy(alpha = 0.86f)
+                    }
+                    if (state.phase == CallPhase.CONNECTED ||
+                        state.phase == CallPhase.OUTGOING_RINGING ||
+                        state.phase == CallPhase.INCOMING_RINGING ||
+                        state.phase == CallPhase.CONNECTING
+                    ) {
+                        Text(
+                            text = statusText,
+                            fontSize = if (state.phase == CallPhase.CONNECTED) 14.5.sp else 16.sp,
+                            fontWeight = if (state.phase == CallPhase.CONNECTED) FontWeight.Normal else FontWeight.SemiBold,
+                            color = statusTint
+                        )
+                    }
                     if (state.isPeerMuted && state.phase == CallPhase.CONNECTED) {
                         Icon(
                             imageVector = Icons.Rounded.MicOff,

@@ -20,6 +20,7 @@ data class CallUiState(
     val callId: String = "",
     val isVideo: Boolean = false,
     val isIncoming: Boolean = false,
+    val isPeerRinging: Boolean = false,
     val isMuted: Boolean = false,
     val isPeerMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,

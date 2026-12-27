@@ -39,6 +39,13 @@ interface MessageAlertNotifier {
     ) {}
 
     fun cancelCallNotification() {}
+
+    fun notifyMissedCall(
+        chatId: String,
+        callerName: String,
+        isVideo: Boolean,
+        timestamp: Long = System.currentTimeMillis()
+    ) {}
 }
 
 /**
@@ -238,6 +245,68 @@ class VaultChatNotifier(
     override fun cancelCallNotification() {
         runCatching {
             NotificationManagerCompat.from(context).cancel(CALL_NOTIFICATION_ID)
+        }
+    }
+
+    override fun notifyMissedCall(
+        chatId: String,
+        callerName: String,
+        isVideo: Boolean,
+        timestamp: Long
+    ) {
+        NotificationChannels.createAll(context)
+        val hasPostPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        if (!hasPostPermission) return
+
+        val missedId = ("missed_$chatId").hashCode()
+        val label = if (isVideo) "Missed video call" else "Missed voice call"
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            context,
+            missedId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val missedAccentColor = 0xFFE53935.toInt()
+        val publicNotification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_CALLS_ID)
+            .setSmallIcon(R.drawable.ic_missed_call)
+            .setContentTitle("VaultChat")
+            .setContentText(label)
+            .setColor(missedAccentColor)
+            .build()
+
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val isSilent = am?.ringerMode == android.media.AudioManager.RINGER_MODE_SILENT
+        val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_CALLS_ID)
+            .setSmallIcon(R.drawable.ic_missed_call)
+            .setColor(missedAccentColor)
+            .setContentTitle(callerName)
+            .setContentText(label)
+            .setWhen(timestamp)
+            .setShowWhen(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
+            .setSilent(isSilent)
+            .setAutoCancel(true)
+            .setContentIntent(openPendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(missedId, notification)
         }
     }
 
