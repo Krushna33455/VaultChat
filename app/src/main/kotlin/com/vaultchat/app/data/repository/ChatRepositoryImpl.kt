@@ -575,6 +575,11 @@ class ChatRepositoryImpl(
                 }
             }
             scope.launch {
+                relay.networkChanged.collect { reason ->
+                    p2pManager?.onLocalNetworkChanged(reason)
+                }
+            }
+            scope.launch {
                 relay.topicConnected.collect { topic ->
                     val room = inviteLinkManager?.getRoomByTopic(topic) ?: return@collect
                     if (com.vaultchat.app.core.notification.VaultChatNotifier.isAppInForeground) {
@@ -2924,7 +2929,7 @@ class ChatRepositoryImpl(
             ok = if (rtc != null) {
                 // Share only connection status ping on MQTT-over-WSS & attempt direct P2P connect
                 sendPresencePing(room, force = true)
-                val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                val connected = rtc.awaitChannelOpen(room, timeoutMs = 18_000L)
                 connected && rtc.sendDirectPacket(room, wirePacket)
             } else {
                 false
@@ -2961,7 +2966,7 @@ class ChatRepositoryImpl(
             val rtc = p2pManager
             val connected = rtc != null && (rtc.isChannelOpen(room.chatId) || run {
                 sendPresencePing(room, force = true)
-                rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                rtc.awaitChannelOpen(room, timeoutMs = 18_000L)
             })
             ok = if (!connected || rtc == null) {
                 false
@@ -3252,7 +3257,7 @@ class ChatRepositoryImpl(
                 true
             } else {
                 sendPresencePing(room)
-                val connected = rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                val connected = rtc.awaitChannelOpen(room, timeoutMs = 18_000L)
                 connected && publishFileOffer(room, entity)
             }
         } else {
@@ -3371,7 +3376,7 @@ class ChatRepositoryImpl(
             val rtc = p2pManager
             val connected = rtc != null && (rtc.isChannelOpen(chatId) || run {
                 sendPresencePing(room, force = true)
-                rtc.awaitChannelOpen(room, timeoutMs = 12_000L)
+                rtc.awaitChannelOpen(room, timeoutMs = 18_000L)
             })
             for (entity in entities) {
                 val tid = entity.transferId ?: continue

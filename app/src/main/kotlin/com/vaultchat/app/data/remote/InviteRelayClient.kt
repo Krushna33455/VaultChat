@@ -2,6 +2,7 @@ package com.vaultchat.app.data.remote
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
@@ -95,6 +96,9 @@ class InviteRelayClient(
     private val _topicConnected = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val topicConnected: SharedFlow<String> = _topicConnected.asSharedFlow()
 
+    private val _networkChanged = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val networkChanged: SharedFlow<String> = _networkChanged.asSharedFlow()
+
     private val desiredTopics = ConcurrentHashMap.newKeySet<String>()
     private val presenceTopics = ConcurrentHashMap.newKeySet<String>()
     private val packetIdSeq = AtomicInteger(1)
@@ -110,16 +114,24 @@ class InviteRelayClient(
     @Volatile
     private var isConnecting: Boolean = false
     @Volatile
+    private var lastBrokerRxMs: Long = 0L
+    @Volatile
     private var reconnectAttempt: Int = 0
     private var pingJob: Job? = null
     private var reconnectJob: Job? = null
     private var networkCallbackRegistered = false
     @Volatile
     private var lastNetworkHandle: Long = 0L
+    @Volatile
+    private var lastLinkSignature: String = ""
+    @Volatile
+    private var lastNetworkLost: Boolean = false
+    @Volatile
+    private var lastNetworkNotifyMs: Long = 0L
 
     /**
-     * Watches OS network switches (Wi-Fi <-> Mobile Data) so a half-open stale socket
-     * is torn down immediately and reconnected on the new network in <300ms.
+     * Watches OS network switches (Wi-Fi <-> Mobile Data), IP renewals, and temporary drops
+     * so half-open stale sockets are torn down immediately and P2P sessions reconnect cleanly.
      */
     fun attachNetworkMonitor(context: Context) {
         synchronized(connectLock) {
@@ -132,11 +144,32 @@ class InviteRelayClient(
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val handle = network.networkHandle
-                    val changed = lastNetworkHandle != 0L && lastNetworkHandle != handle
+                    val changed = (lastNetworkHandle != 0L && lastNetworkHandle != handle) || lastNetworkLost
                     lastNetworkHandle = handle
+                    lastNetworkLost = false
                     if (changed) {
-                        Log.i(TAG, "Network switched (handle=$handle) — forcing immediate MQTT-WSS reconnect")
-                        onNetworkChanged()
+                        Log.i(TAG, "Network switched/restored (handle=$handle) — reconnecting MQTT-WSS & P2P")
+                        onNetworkChanged(reason = "network_available")
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (lastNetworkHandle != 0L && network.networkHandle != lastNetworkHandle) return
+                    val sig = linkProperties.linkAddresses
+                        .mapNotNull { it.address.hostAddress }
+                        .sorted()
+                        .joinToString(",")
+                    val prev = lastLinkSignature
+                    lastLinkSignature = sig
+                    if (prev.isNotEmpty() && sig.isNotEmpty() && sig != prev) {
+                        Log.i(TAG, "IP/link changed — reconnecting MQTT-WSS & P2P")
+                        onNetworkChanged(reason = "ip_changed")
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (network.networkHandle == lastNetworkHandle) {
+                        lastNetworkLost = true
                     }
                 }
             })
@@ -145,7 +178,10 @@ class InviteRelayClient(
         }
     }
 
-    fun onNetworkChanged() {
+    fun onNetworkChanged(reason: String = "manual") {
+        val now = System.currentTimeMillis()
+        if (reason != "manual" && now - lastNetworkNotifyMs < 400L) return
+        lastNetworkNotifyMs = now
         synchronized(connectLock) {
             reconnectAttempt = 0
             if (!customBrokerPinned) {
@@ -157,6 +193,7 @@ class InviteRelayClient(
         if (desiredTopics.isNotEmpty() || connectWaiters.isNotEmpty()) {
             ensureSocketConnected()
         }
+        _networkChanged.tryEmit(reason)
     }
 
     fun getHttpBaseUrl(): String = brokerUrl
@@ -218,6 +255,23 @@ class InviteRelayClient(
 
     fun ensureAllAlive() {
         if (desiredTopics.isEmpty()) return
+        val ws = activeSocket
+        if (isMqttConnected && ws != null) {
+            val silentMs = System.currentTimeMillis() - lastBrokerRxMs
+            if (lastBrokerRxMs > 0L && silentMs > 65_000L) {
+                Log.w(TAG, "MQTT-WSS stale socket (${silentMs}ms without broker RX) — forcing reconnect")
+                closeActiveSocket(immediateCancel = true)
+                ensureSocketConnected()
+                return
+            }
+            if (lastBrokerRxMs > 0L && silentMs > PING_INTERVAL_MS) {
+                val ok = runCatching { ws.send(byteArrayOf(0xC0.toByte(), 0x00).toByteString()) }.getOrDefault(false)
+                if (!ok) {
+                    onSocketLost()
+                }
+            }
+            return
+        }
         if (!isMqttConnected && !isConnecting) {
             ensureSocketConnected()
         }
@@ -389,6 +443,12 @@ class InviteRelayClient(
             while (isActive && activeSocket === ws && isMqttConnected) {
                 delay(PING_INTERVAL_MS)
                 if (activeSocket !== ws || !isMqttConnected) break
+                val silentMs = System.currentTimeMillis() - lastBrokerRxMs
+                if (lastBrokerRxMs > 0L && silentMs > 60_000L) {
+                    Log.w(TAG, "MQTT-WSS PINGRESP timeout (${silentMs}ms) — dropping half-open socket")
+                    onSocketLost()
+                    break
+                }
                 val ok = runCatching { ws.send(byteArrayOf(0xC0.toByte(), 0x00).toByteString()) }.getOrDefault(false)
                 if (!ok) {
                     onSocketLost()
@@ -436,6 +496,7 @@ class InviteRelayClient(
         }
 
         packets.forEach { (header, payload) ->
+            lastBrokerRxMs = System.currentTimeMillis()
             when (header and 0xF0) {
                 0x20 -> { // CONNACK
                     val rc = if (payload.size >= 2) payload[1].toInt() and 0xFF else 0xFF
@@ -443,6 +504,7 @@ class InviteRelayClient(
                         Log.i(TAG, "MQTT-WSS CONNECTED broker=$brokerUrl topics=${desiredTopics.size}")
                         isMqttConnected = true
                         isConnecting = false
+                        lastBrokerRxMs = System.currentTimeMillis()
                         reconnectAttempt = 0
                         lastPublishError = null
                         startPingLoop(ws)

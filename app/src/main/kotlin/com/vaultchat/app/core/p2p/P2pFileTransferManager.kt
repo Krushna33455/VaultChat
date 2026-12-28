@@ -171,7 +171,7 @@ class P2pFileTransferManager(
         const val MAX_BUFFERED_AMOUNT = 512L * 1024L
         const val MAX_SIGNAL_CHUNK_CHARS = 1_800
         const val IDLE_CLOSE_MS = 10L * 60_000L
-        const val CONNECT_TIMEOUT_MS = 7_000L
+        const val CONNECT_TIMEOUT_MS = 12_000L
         const val KEEPALIVE_INTERVAL_MS = 15_000L
         const val DEAD_PEER_MS = 35_000L
         const val ACK_INTERVAL_CHUNKS = 16
@@ -179,12 +179,14 @@ class P2pFileTransferManager(
         val DEFAULT_STUN_SERVERS = listOf(
             "stun:stun.l.google.com:19302",
             "stun:stun1.l.google.com:19302",
+            "stun:stun.cloudflare.com:3478",
             "stun:global.stun.twilio.com:3478"
         )
     }
 
     private class ChatRtcSession(
         val chatId: String,
+        @Volatile var activeRoom: InviteRoomRecord? = null,
         @Volatile var peerConnection: PeerConnection? = null,
         @Volatile var dataChannel: DataChannel? = null,
         @Volatile var localOfferNonce: String = "",
@@ -194,6 +196,7 @@ class P2pFileTransferManager(
         @Volatile var lastRemoteActivityMs: Long = 0L,
         var idleJob: Job? = null,
         var keepaliveJob: Job? = null,
+        var disconnectedJob: Job? = null,
         val pendingIceCandidates: MutableList<IceCandidate> = mutableListOf(),
         val gatheredLocalIce: MutableList<String> = mutableListOf(),
         var iceFlushJob: Job? = null,
@@ -314,13 +317,42 @@ class P2pFileTransferManager(
      * Always tears down any existing/stale WebRTC session and starts a brand-new connection.
      * Called whenever a user opens a chat so zombie channels never block messaging.
      */
+    /**
+     * Triggered on OS network switch (Wi-Fi <-> Mobile Data), IP change, or route restore.
+     * Cleanly resets any zombie PeerConnection while keeping session state, queued messages,
+     * and pending file transfers intact, then immediately opens a fresh connection on the new network.
+     */
+    fun onLocalNetworkChanged(reason: String) {
+        val activeSessions = sessions.values.toList()
+        if (activeSessions.isEmpty()) return
+        Log.i(TAG, "Network changed ($reason) — refreshing ${activeSessions.size} active P2P session(s)")
+        scope.launch {
+            for (session in activeSessions) {
+                val room = session.activeRoom ?: continue
+                synchronized(session) {
+                    session.activeRoom = room
+                    createPeerConnectionAndOffer(room, session)
+                }
+            }
+        }
+    }
+
     fun reconnectFresh(room: InviteRoomRecord) {
         scope.launch {
-            val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId) }
+            val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId, activeRoom = room) }
             synchronized(session) {
+                session.activeRoom = room
                 val now = System.currentTimeMillis()
-                // Avoid hammering twice within 2s during rapid reopen/double-tap
-                if (session.isConnecting && (now - session.connectingSinceMs) < 2_000L) {
+                // Never tear down a healthy OPEN DataChannel on chat open — just nudge with a 1-byte ping
+                if (session.isChannelOpen && session.dataChannel?.state() == DataChannel.State.OPEN) {
+                    runCatching {
+                        session.dataChannel?.send(DataChannel.Buffer(ByteBuffer.wrap(byteArrayOf(FRAME_PING)), true))
+                    }
+                    touchIdleTimer(session)
+                    return@launch
+                }
+                // Let an in-flight STUN/ICE handshake finish instead of killing it right before it connects
+                if (session.isConnecting && (now - session.connectingSinceMs) < CONNECT_TIMEOUT_MS) {
                     return@launch
                 }
                 Log.i(TAG, "Starting fresh WebRTC connection on chat open chat=${room.chatId}")
@@ -342,8 +374,9 @@ class P2pFileTransferManager(
 
     fun ensureConnectionAsOfferer(room: InviteRoomRecord) {
         scope.launch {
-            val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId) }
+            val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId, activeRoom = room) }
             synchronized(session) {
+                session.activeRoom = room
                 if (session.isChannelOpen && session.dataChannel?.state() == DataChannel.State.OPEN) {
                     touchIdleTimer(session)
                     return@launch
@@ -439,6 +472,8 @@ class P2pFileTransferManager(
         session.iceFlushJob = null
         session.keepaliveJob?.cancel()
         session.keepaliveJob = null
+        session.disconnectedJob?.cancel()
+        session.disconnectedJob = null
         synchronized(session.gatheredLocalIce) { session.gatheredLocalIce.clear() }
         synchronized(session.pendingIceCandidates) { session.pendingIceCandidates.clear() }
         session.remoteDescriptionSet = false
@@ -521,8 +556,9 @@ class P2pFileTransferManager(
     }
 
     private fun handleRemoteOffer(room: InviteRoomRecord, sdp: String, nonce: String) {
-        val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId) }
+        val session = sessions.getOrPut(room.chatId) { ChatRtcSession(room.chatId, activeRoom = room) }
         synchronized(session) {
+            session.activeRoom = room
             val now = System.currentTimeMillis()
             val ageMs = now - session.connectingSinceMs
             if (session.isChannelOpen && session.dataChannel?.state() == DataChannel.State.OPEN) {
@@ -659,7 +695,7 @@ class P2pFileTransferManager(
             count++
             synchronized(session.pendingIceCandidates) {
                 if (pc != null && session.remoteDescriptionSet) {
-                    pc.addIceCandidate(candidate)
+                    runCatching { pc.addIceCandidate(candidate) }
                 } else {
                     session.pendingIceCandidates.add(candidate)
                 }
@@ -695,7 +731,7 @@ class P2pFileTransferManager(
             session.pendingIceCandidates.clear()
             c
         }
-        copy.forEach { pc.addIceCandidate(it) }
+        copy.forEach { runCatching { pc.addIceCandidate(it) } }
         if (copy.isNotEmpty()) {
             Log.i(TAG, "Flushed ${copy.size} buffered ICE candidate(s) chat=${session.chatId}")
         }
@@ -722,8 +758,50 @@ class P2pFileTransferManager(
                 if (session.peerConnection !== pcRef) return
                 Log.i(TAG, "ICE state=$state chat=${room.chatId}")
                 when (state) {
-                    PeerConnection.IceConnectionState.FAILED,
+                    PeerConnection.IceConnectionState.CONNECTED,
+                    PeerConnection.IceConnectionState.COMPLETED -> {
+                        session.disconnectedJob?.cancel()
+                        session.disconnectedJob = null
+                    }
+                    PeerConnection.IceConnectionState.DISCONNECTED -> {
+                        session.disconnectedJob?.cancel()
+                        session.disconnectedJob = scope.launch {
+                            delay(2_500L)
+                            synchronized(session) {
+                                if (session.peerConnection === pcRef &&
+                                    pcRef.iceConnectionState() == PeerConnection.IceConnectionState.DISCONNECTED
+                                ) {
+                                    session.isChannelOpen = false
+                                    session.isConnecting = false
+                                    if (room.localSenderId < room.peerUserId || hasActiveTransferForChat(room.chatId)) {
+                                        Log.i(TAG, "ICE stayed DISCONNECTED — reconnecting chat=${room.chatId}")
+                                        createPeerConnectionAndOffer(room, session)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PeerConnection.IceConnectionState.FAILED -> {
+                        session.disconnectedJob?.cancel()
+                        session.disconnectedJob = null
+                        session.isChannelOpen = false
+                        session.isConnecting = false
+                        completeOpenWaiters(room.chatId, false)
+                        if (room.localSenderId < room.peerUserId || hasActiveTransferForChat(room.chatId)) {
+                            session.disconnectedJob = scope.launch {
+                                delay(1_500L)
+                                synchronized(session) {
+                                    if (session.peerConnection === pcRef && !session.isChannelOpen) {
+                                        Log.i(TAG, "ICE FAILED — retrying fresh offer chat=${room.chatId}")
+                                        createPeerConnectionAndOffer(room, session)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     PeerConnection.IceConnectionState.CLOSED -> {
+                        session.disconnectedJob?.cancel()
+                        session.disconnectedJob = null
                         session.isChannelOpen = false
                         session.isConnecting = false
                         completeOpenWaiters(room.chatId, false)
