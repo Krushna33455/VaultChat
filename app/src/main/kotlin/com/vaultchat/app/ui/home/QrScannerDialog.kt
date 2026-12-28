@@ -250,11 +250,15 @@ fun AddContactQrDialog(
                     )
                 }
                 var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+                val isScannerDisposed = remember { mutableStateOf(false) }
 
                 DisposableEffect(Unit) {
+                    isScannerDisposed.value = false
                     onDispose {
+                        isScannerDisposed.value = true
                         runCatching { boundCamera?.cameraControl?.enableTorch(false) }
                         runCatching { cameraProviderRef?.unbindAll() }
+                        cameraProviderRef = null
                         executor.shutdownNow()
                     }
                 }
@@ -270,6 +274,10 @@ fun AddContactQrDialog(
                         future.addListener({
                             val provider = runCatching { future.get() }.getOrNull() ?: return@addListener
                             cameraProviderRef = provider
+                            if (isScannerDisposed.value) {
+                                runCatching { provider.unbindAll() }
+                                return@addListener
+                            }
                             val resSelector = ResolutionSelector.Builder()
                                 .setResolutionStrategy(
                                     ResolutionStrategy(

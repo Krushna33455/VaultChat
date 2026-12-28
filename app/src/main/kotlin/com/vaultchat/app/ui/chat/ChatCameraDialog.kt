@@ -350,6 +350,19 @@ fun ChatCameraDialog(
             run {
                 // Full-screen CameraX preview (COMPATIBLE mode avoids SurfaceView BufferQueue glitches)
                 val previewViewRef = remember { mutableStateOf<PreviewView?>(null) }
+                val cameraProviderRef = remember { mutableStateOf<ProcessCameraProvider?>(null) }
+                val isCameraDisposed = remember { mutableStateOf(false) }
+
+                DisposableEffect(Unit) {
+                    isCameraDisposed.value = false
+                    onDispose {
+                        isCameraDisposed.value = true
+                        imageCaptureRef.value = null
+                        runCatching { cameraProviderRef.value?.unbindAll() }
+                        cameraProviderRef.value = null
+                    }
+                }
+
                 AndroidView(
                     factory = { ctx ->
                         PreviewView(ctx).apply {
@@ -366,6 +379,11 @@ fun ChatCameraDialog(
                     providerFuture.addListener({
                         runCatching {
                             val provider = providerFuture.get()
+                            cameraProviderRef.value = provider
+                            if (isCameraDisposed.value) {
+                                provider.unbindAll()
+                                return@addListener
+                            }
                             val preview = Preview.Builder().build().also {
                                 it.setSurfaceProvider(previewView.surfaceProvider)
                             }

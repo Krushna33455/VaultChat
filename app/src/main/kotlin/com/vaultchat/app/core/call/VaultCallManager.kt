@@ -153,6 +153,8 @@ class VaultCallManager(
     private var durationJob: Job? = null
     private var reconnectTimeoutJob: Job? = null
     private var autoDismissJob: Job? = null
+    private var cameraRetryJob: Job? = null
+    @Volatile private var cameraRetryCount: Int = 0
     private var ringbackJob: Job? = null
     private var ringtoneFallbackJob: Job? = null
     @Volatile private var activeRingtone: Ringtone? = null
@@ -436,6 +438,9 @@ class VaultCallManager(
             runCatching {
                 localVideoTrack?.setEnabled(!nextOff)
                 if (nextOff) {
+                    cameraRetryJob?.cancel()
+                    cameraRetryJob = null
+                    cameraRetryCount = 0
                     (videoCapturer as? CameraVideoCapturer)?.stopCapture()
                 } else {
                     if (videoCapturer == null) {
@@ -981,11 +986,52 @@ class VaultCallManager(
             activeCaptureHeight = capH
             activeCaptureFps = capFps
 
-            val capturer = enumerator.createCapturer(deviceName, null) ?: return
+            var capturerRef: CameraVideoCapturer? = null
+            val eventsHandler = object : CameraVideoCapturer.CameraEventsHandler {
+                override fun onCameraError(errorDescription: String?) {
+                    Log.w(TAG, "Camera error: $errorDescription")
+                    _uiState.update { it.copy(hasLocalVideo = false) }
+                    val ref = capturerRef ?: return
+                    if (cameraRetryCount >= 3 || _uiState.value.isCameraOff || !_uiState.value.isActiveOrRinging) {
+                        return
+                    }
+                    cameraRetryCount += 1
+                    val attempt = cameraRetryCount
+                    cameraRetryJob?.cancel()
+                    cameraRetryJob = ioScope.launch {
+                        delay(700L)
+                        rtcExecutor.execute {
+                            if (videoCapturer === ref && !_uiState.value.isCameraOff && _uiState.value.isActiveOrRinging) {
+                                Log.i(TAG, "Retrying local camera capture (attempt=$attempt)")
+                                runCatching { ref.startCapture(capW, capH, capFps) }
+                                    .onFailure { Log.w(TAG, "Camera retry failed: ${it.message}") }
+                            }
+                        }
+                    }
+                }
+                override fun onCameraDisconnected() {
+                    Log.w(TAG, "Camera disconnected")
+                    _uiState.update { it.copy(hasLocalVideo = false) }
+                }
+                override fun onCameraFreezed(errorDescription: String?) {
+                    Log.w(TAG, "Camera freezed: $errorDescription")
+                }
+                override fun onCameraOpening(cameraName: String?) {}
+                override fun onFirstFrameAvailable() {
+                    cameraRetryCount = 0
+                    if (!_uiState.value.isCameraOff) {
+                        _uiState.update { it.copy(hasLocalVideo = true) }
+                    }
+                }
+                override fun onCameraClosed() {}
+            }
+            val capturer = enumerator.createCapturer(deviceName, eventsHandler) ?: return
+            capturerRef = capturer
             val helper = SurfaceTextureHelper.create("VaultCallCapture", egl.eglBaseContext)
             val source = f.createVideoSource(capturer.isScreencast)
             source.adaptOutputFormat(capW, capH, capFps)
             capturer.initialize(helper, appContext, source.capturerObserver)
+            cameraRetryCount = 0
             capturer.startCapture(capW, capH, capFps)
 
             val track = f.createVideoTrack("vc_video_${UUID.randomUUID()}", source)
@@ -1275,6 +1321,9 @@ class VaultCallManager(
     }
 
     private fun cleanupNativeResources() {
+        cameraRetryJob?.cancel()
+        cameraRetryJob = null
+        cameraRetryCount = 0
         rtcExecutor.execute {
             runCatching {
                 remoteVideoTrack?.let { t -> remoteRenderer?.let { t.removeSink(it) } }
