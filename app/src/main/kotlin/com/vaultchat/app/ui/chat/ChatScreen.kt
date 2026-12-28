@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -545,7 +546,9 @@ fun ChatScreen(
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable { viewModel.onOpenSecuritySheet() }
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.onOpenSecuritySheet() }
                     ) {
                         AvatarBadge(
                             initials = peer?.initials ?: "?",
@@ -555,7 +558,7 @@ fun ChatScreen(
                             showOnlineDot = false
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f, fill = false)) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     text = peer?.shownName ?: "VaultChat",
@@ -583,12 +586,18 @@ fun ChatScreen(
                                 },
                                 fontSize = 12.sp,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                softWrap = false,
                                 color = if (peer?.isTyping == true) {
                                     Color(0xFFA7F3D0)
                                 } else {
                                     Color.White.copy(alpha = 0.85f)
-                                }
+                                },
+                                modifier = Modifier.basicMarquee(
+                                    iterations = Int.MAX_VALUE,
+                                    repeatDelayMillis = 2000,
+                                    initialDelayMillis = 1200,
+                                    velocity = 32.dp
+                                )
                             )
                         }
                     }
