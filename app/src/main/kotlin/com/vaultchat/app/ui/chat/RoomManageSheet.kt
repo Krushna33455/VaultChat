@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,7 +38,6 @@ import com.vaultchat.app.ui.theme.VaultChatThemeTokens
 import com.vaultchat.app.ui.theme.VaultDangerRed
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,7 +64,8 @@ fun GroupManageSheet(
                 color = colors.textPrimary
             )
             if (room.expiresAtMs > 0L) {
-                val expLabel = SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()).format(Date(room.expiresAtMs))
+                val locale = LocalLocale.current.platformLocale
+                val expLabel = SimpleDateFormat("dd MMM HH:mm", locale).format(Date(room.expiresAtMs))
                 Text(
                     text = "Expires: $expLabel",
                     fontSize = 12.sp,

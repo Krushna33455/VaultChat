@@ -205,7 +205,7 @@ fun HomeScreen(
                                 }
                                 Text(
                                     text = if (!ownerProfile?.username.isNullOrBlank()) {
-                                        "@${ownerProfile?.username}"
+                                        "@${ownerProfile.username}"
                                     } else {
                                         "#${ownerProfile?.hashId.orEmpty().ifBlank { "Profile & QR" }}"
                                     },

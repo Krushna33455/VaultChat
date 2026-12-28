@@ -2968,7 +2968,7 @@ class ChatRepositoryImpl(
                 sendPresencePing(room, force = true)
                 rtc.awaitChannelOpen(room, timeoutMs = 18_000L)
             })
-            ok = if (!connected || rtc == null) {
+            ok = if (!connected) {
                 false
             } else if (entity.type == MessageType.TEXT.name) {
                 val packet = InviteWireInnerPacket(

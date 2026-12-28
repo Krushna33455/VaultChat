@@ -673,9 +673,47 @@ class ChatViewModel(
         fullscreenImageBytes.value = null
     }
 
+    // Dedicated high-quality cache (up to 1080px ARGB_8888) for single-photo chat bubbles only;
+    // grouped album tiles stay on the lightweight 280px RGB_565 thumbnail cache.
+    private val singlePhotoCache = object : android.util.LruCache<String, android.graphics.Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: android.graphics.Bitmap): Int =
+            if (value.isRecycled) 0 else value.byteCount
+    }
+
     fun getCachedThumbnail(fileName: String?): android.graphics.Bitmap? {
         if (fileName == null) return null
         return chatRepository.getCachedThumbnail(fileName)
+    }
+
+    fun getCachedSinglePhoto(fileName: String?): android.graphics.Bitmap? {
+        if (fileName == null) return null
+        return singlePhotoCache.get(fileName)?.takeUnless { it.isRecycled }
+    }
+
+    suspend fun loadOrDecodeSinglePhoto(fileName: String?): android.graphics.Bitmap? {
+        if (fileName == null) return null
+        getCachedSinglePhoto(fileName)?.let { return it }
+        while (!isTransitionSettled.value) delay(25L)
+        return withContext(Dispatchers.IO) {
+            getCachedSinglePhoto(fileName)?.let { return@withContext it }
+            val bytes = chatRepository.getCachedMediaBytes(fileName)
+                ?: mediaStore.readDecryptedMedia(fileName)
+                ?: return@withContext null
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+            var sample = 1
+            while (bounds.outWidth / sample > 1080 || bounds.outHeight / sample > 1080) {
+                sample *= 2
+            }
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+            }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.also {
+                singlePhotoCache.put(fileName, it)
+            }
+        }
     }
 
     suspend fun loadOrDecodeThumbnail(fileName: String?): android.graphics.Bitmap? {

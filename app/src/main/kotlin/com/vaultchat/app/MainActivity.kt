@@ -82,8 +82,8 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             val callManager = (application as VaultChatApplication).container.chatRepository.callManager
             if (callManager?.uiState?.value?.phase == CallPhase.INCOMING_RINGING) {
                 callManager.silenceIncomingCall()
@@ -91,7 +91,7 @@ class MainActivity : ComponentActivity() {
                 return true
             }
         }
-        return super.dispatchKeyEvent(event)
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun handleIntent(intent: Intent?) {

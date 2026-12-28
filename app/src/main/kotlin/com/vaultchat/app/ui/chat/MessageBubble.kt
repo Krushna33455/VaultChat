@@ -33,14 +33,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallMissed
+import androidx.compose.material.icons.automirrored.rounded.MissedVideoCall
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
-import androidx.compose.material.icons.rounded.CallMissed
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MissedVideoCall
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Videocam
@@ -103,6 +103,8 @@ fun MessageBubble(
     message: Message,
     thumbnailProvider: (String?) -> Bitmap? = { null },
     thumbnailLoader: suspend (String?) -> Bitmap? = { null },
+    singlePhotoProvider: (String?) -> Bitmap? = { null },
+    singlePhotoLoader: (suspend (String?) -> Bitmap?)? = null,
     videoThumbnailLoader: suspend (String?) -> Bitmap? = { null },
     rawMediaLoader: suspend (String?) -> ByteArray? = { null },
     onImageClick: (String) -> Unit,
@@ -182,9 +184,9 @@ fun MessageBubble(
                                     ) {
                                         Icon(
                                             imageVector = when {
-                                                isVideoCall && isUnanswered -> Icons.Rounded.MissedVideoCall
+                                                isVideoCall && isUnanswered -> Icons.AutoMirrored.Rounded.MissedVideoCall
                                                 isVideoCall -> Icons.Rounded.Videocam
-                                                isUnanswered -> Icons.Rounded.CallMissed
+                                                isUnanswered -> Icons.AutoMirrored.Rounded.CallMissed
                                                 else -> Icons.Rounded.Call
                                             },
                                             contentDescription = if (isVideoCall) "Video call" else "Voice call",
@@ -439,12 +441,20 @@ fun MessageBubble(
                             isGifMedia(message.mediaMimeType, message.mediaPath) ||
                                 (animatedBytes != null && isAnimatedImageBytes(animatedBytes!!))
                         }
+                        val cachedHq = remember(message.mediaPath) {
+                            singlePhotoProvider(message.mediaPath)
+                        }
                         val cachedBmp = remember(message.mediaPath) {
-                            thumbnailProvider(message.mediaPath)
+                            cachedHq ?: thumbnailProvider(message.mediaPath)
                         }
                         val loadedBmp by produceState(initialValue = cachedBmp, message.mediaPath) {
-                            if (value == null && message.mediaPath != null) {
-                                value = thumbnailLoader(message.mediaPath)
+                            if (cachedHq == null && message.mediaPath != null) {
+                                val hq = singlePhotoLoader?.invoke(message.mediaPath)
+                                if (hq != null) {
+                                    value = hq
+                                } else if (value == null) {
+                                    value = thumbnailLoader(message.mediaPath)
+                                }
                             }
                         }
                         val imageBitmap = remember(loadedBmp) { loadedBmp?.asImageBitmap() }
@@ -477,7 +487,7 @@ fun MessageBubble(
                                         } else if (hasVisual && message.mediaPath != null) {
                                             onImageClick(message.mediaPath)
                                         } else if (missingFileForReceiver) {
-                                            val tid = message.transferId ?: return@combinedClickable
+                                            val tid = message.transferId
                                             if (message.transferState == FileTransferState.FAILED) {
                                                 onReceiveOrResumeClick(tid)
                                             } else {
@@ -690,7 +700,7 @@ fun MessageBubble(
                                             when {
                                                 hasLocal -> onOpenMediaClick(message)
                                                 isMissingForReceiver -> {
-                                                    val tid = message.transferId ?: return@combinedClickable
+                                                    val tid = message.transferId
                                                     if (message.transferState == FileTransferState.FAILED) {
                                                         onReceiveOrResumeClick(tid)
                                                     } else {
@@ -863,7 +873,7 @@ fun MessageBubble(
                                             when {
                                                 hasLocal -> onOpenMediaClick(message)
                                                 isMissingForReceiver -> {
-                                                    val tid = message.transferId ?: return@combinedClickable
+                                                    val tid = message.transferId
                                                     if (message.transferState == FileTransferState.FAILED) {
                                                         onReceiveOrResumeClick(tid)
                                                     } else {

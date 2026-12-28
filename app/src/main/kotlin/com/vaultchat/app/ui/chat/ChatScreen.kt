@@ -86,15 +86,16 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import android.content.ClipData
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -131,7 +132,7 @@ fun ChatScreen(
     val timelineItems = remember(state.messages) { groupTimelineItems(state.messages) }
     val colors = VaultChatThemeTokens.colors
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = if (timelineItems.isNotEmpty()) timelineItems.lastIndex + 1 else 0
@@ -503,7 +504,9 @@ fun ChatScreen(
                                     val copied = selectedMessages.joinToString("\n") {
                                         com.vaultchat.app.domain.model.ReplyCodec.stripHeader(it.content)
                                     }
-                                    clipboardManager.setText(AnnotatedString(copied))
+                                    coroutineScope.launch {
+                                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("VaultChat", copied)))
+                                    }
                                     selectedMessageIds = emptySet()
                                 }
                             ) {
@@ -827,6 +830,8 @@ fun ChatScreen(
                                     message = message,
                                     thumbnailProvider = { path -> viewModel.getCachedThumbnail(path) },
                                     thumbnailLoader = { path -> viewModel.loadOrDecodeThumbnail(path) },
+                                    singlePhotoProvider = { path -> viewModel.getCachedSinglePhoto(path) },
+                                    singlePhotoLoader = { path -> viewModel.loadOrDecodeSinglePhoto(path) },
                                     videoThumbnailLoader = { path -> viewModel.loadOrExtractVideoThumbnail(context.cacheDir, path) },
                                     rawMediaLoader = { path ->
                                         viewModel.awaitTransitionSettled()
@@ -1222,9 +1227,10 @@ fun ChatScreen(
                 viewModel.onResendMessage(targetMsg)
             },
             onCopy = {
-                clipboardManager.setText(
-                    AnnotatedString(com.vaultchat.app.domain.model.ReplyCodec.stripHeader(targetMsg.content))
-                )
+                val copied = com.vaultchat.app.domain.model.ReplyCodec.stripHeader(targetMsg.content)
+                coroutineScope.launch {
+                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("VaultChat", copied)))
+                }
                 longPressedMessage = null
             },
             onInspect = {

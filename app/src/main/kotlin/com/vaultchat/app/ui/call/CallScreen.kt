@@ -41,9 +41,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallMissed
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
-import androidx.compose.material.icons.rounded.CallMissed
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
@@ -52,8 +54,6 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -359,8 +359,8 @@ fun CallScreen(
                             state.phase == CallPhase.RECONNECTING -> Icons.Rounded.WifiOff
                             state.endReason.contains("offline", ignoreCase = true) -> Icons.Rounded.WifiOff
                             state.endReason.contains("dropped", ignoreCase = true) -> Icons.Rounded.WifiOff
-                            state.endReason.contains("No answer", ignoreCase = true) -> Icons.Rounded.CallMissed
-                            state.endReason.contains("Missed", ignoreCase = true) -> Icons.Rounded.CallMissed
+                            state.endReason.contains("No answer", ignoreCase = true) -> Icons.AutoMirrored.Rounded.CallMissed
+                            state.endReason.contains("Missed", ignoreCase = true) -> Icons.AutoMirrored.Rounded.CallMissed
                             else -> Icons.Rounded.CallEnd
                         }
                         Spacer(modifier = Modifier.height(22.dp))
@@ -649,7 +649,7 @@ fun CallScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             CallRoundButton(
-                                icon = if (state.isSpeakerOn) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
+                                icon = if (state.isSpeakerOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
                                 contentDescription = "Toggle speaker",
                                 containerColor = if (state.isSpeakerOn) Color.White else Color.White.copy(alpha = 0.14f),
                                 iconTint = if (state.isSpeakerOn) Color(0xFF0B141A) else Color.White,

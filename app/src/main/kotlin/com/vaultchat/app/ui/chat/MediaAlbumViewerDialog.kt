@@ -734,7 +734,7 @@ fun MediaAlbumViewerDialog(
                                                 }
                                             }
                                             missingForReceiver -> {
-                                                val tid = msg.transferId ?: return@combinedClickable
+                                                val tid = msg.transferId
                                                 if (msg.transferState == FileTransferState.FAILED) {
                                                     onReceiveOrResumeClick(tid)
                                                 } else {
@@ -751,7 +751,7 @@ fun MediaAlbumViewerDialog(
                         ) {
                             if (isAnim && animBytes != null) {
                                 AnimatedGifImage(
-                                    bytes = animBytes!!,
+                                    bytes = animBytes,
                                     scaleType = android.widget.ImageView.ScaleType.CENTER_CROP,
                                     modifier = Modifier.fillMaxSize()
                                 )

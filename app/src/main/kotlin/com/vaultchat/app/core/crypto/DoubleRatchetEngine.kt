@@ -207,7 +207,7 @@ class DoubleRatchetEngine(
 
         val alignedRecvChain = skipMessageKeys(
             chainKey = recvChain,
-            remotePubKey = workingRemotePub!!,
+            remotePubKey = workingRemotePub,
             fromIndex = workingRecvN,
             untilIndex = header.messageNumber,
             skippedMap = workingSkipped
