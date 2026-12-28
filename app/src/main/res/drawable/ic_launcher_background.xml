@@ -1,0 +1,88 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep obsidian-to-emerald base gradient -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="12"
+                android:startY="6"
+                android:endX="96"
+                android:endY="102">
+                <item android:offset="0" android:color="#FF031012" />
+                <item android:offset="0.52" android:color="#FF062723" />
+                <item android:offset="1" android:color="#FF0A4237" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Upper-left cool cyan ambient bloom -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="26"
+                android:centerY="20"
+                android:gradientRadius="62">
+                <item android:offset="0" android:color="#2E1CE8B5" />
+                <item android:offset="1" android:color="#001CE8B5" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Center radial glow directly behind the vault-chat emblem -->
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="52"
+                android:gradientRadius="46">
+                <item android:offset="0" android:color="#4700F0A8" />
+                <item android:offset="0.55" android:color="#1A00C88C" />
+                <item android:offset="1" android:color="#0000C88C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle futuristic hexagonal mesh frame -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#1A34F5B4"
+        android:strokeWidth="0.9"
+        android:pathData="M54,10 L92,32 L92,76 L54,98 L16,76 L16,32 Z" />
+
+    <!-- Subtle inner concentric precision ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#1F5FFFD0"
+        android:strokeWidth="0.7"
+        android:pathData="M54,18 A36,36 0 1,1 53.99,18 Z" />
+
+    <!-- Minimal encrypted signal rays at outer corners -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#1434F5B4"
+        android:strokeWidth="0.8"
+        android:strokeLineCap="round"
+        android:pathData="M16,32 L4,25 M92,32 L104,25 M92,76 L104,83 M16,76 L4,83 M54,10 L54,0 M54,98 L54,108" />
+
+    <!-- Subtle lower corner cyber node dots -->
+    <path
+        android:fillColor="#265FFFD0"
+        android:pathData="M16,32 m-1.4,0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0" />
+    <path
+        android:fillColor="#265FFFD0"
+        android:pathData="M92,32 m-1.4,0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0" />
+    <path
+        android:fillColor="#265FFFD0"
+        android:pathData="M92,76 m-1.4,0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0" />
+    <path
+        android:fillColor="#265FFFD0"
+        android:pathData="M16,76 m-1.4,0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0" />
+</vector>
