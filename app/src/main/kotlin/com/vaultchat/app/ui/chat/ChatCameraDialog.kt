@@ -67,6 +67,7 @@ import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -149,12 +150,16 @@ fun ChatCameraDialog(
     var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
     var isCapturing by remember { mutableStateOf(false) }
     var isSending by remember { mutableStateOf(false) }
+    var capturedPhotoFile by remember { mutableStateOf<File?>(null) }
 
     val imageCaptureRef = remember { mutableStateOf<ImageCapture?>(null) }
     val captureExecutor = remember { Executors.newSingleThreadExecutor() }
 
     DisposableEffect(Unit) {
-        onDispose { captureExecutor.shutdown() }
+        onDispose {
+            captureExecutor.shutdown()
+            runCatching { capturedPhotoFile?.delete() }
+        }
     }
 
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
@@ -221,9 +226,42 @@ fun ChatCameraDialog(
         }
     }
 
+    fun discardCapturedPhoto() {
+        val file = capturedPhotoFile
+        capturedPhotoFile = null
+        if (file != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    fun confirmCapturedPhoto() {
+        val file = capturedPhotoFile ?: return
+        if (isSending) return
+        isSending = true
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                try {
+                    encodeHighQualityFileBytes(file, hd = hdEnabled)
+                } finally {
+                    runCatching { file.delete() }
+                }
+            }
+            capturedPhotoFile = null
+            if (bytes != null) {
+                onSendImages(listOf(bytes to "image/jpeg"))
+                onDismiss()
+            } else {
+                isSending = false
+                Toast.makeText(context, "Failed to process photo", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     fun captureHighResPhoto() {
         val capture = imageCaptureRef.value ?: return
-        if (isCapturing || isSending) return
+        if (isCapturing || isSending || capturedPhotoFile != null) return
         isCapturing = true
         val dir = File(context.cacheDir, "captures").apply { mkdirs() }
         val outFile = File(dir, "vc_cam_${System.currentTimeMillis()}.jpg")
@@ -234,19 +272,15 @@ fun ChatCameraDialog(
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     scope.launch {
-                        val bytes = withContext(Dispatchers.IO) {
-                            try {
-                                encodeHighQualityFileBytes(outFile, hd = hdEnabled)
-                            } finally {
-                                runCatching { outFile.delete() }
+                        isCapturing = false
+                        if (outFile.exists() && outFile.length() > 0L) {
+                            capturedPhotoFile?.let { prev ->
+                                withContext(Dispatchers.IO) { runCatching { prev.delete() } }
                             }
-                        }
-                        if (bytes != null) {
-                            onSendImages(listOf(bytes to "image/jpeg"))
-                            onDismiss()
+                            capturedPhotoFile = outFile
                         } else {
-                            isCapturing = false
-                            Toast.makeText(context, "Failed to process photo", Toast.LENGTH_SHORT).show()
+                            runCatching { outFile.delete() }
+                            Toast.makeText(context, "Failed to capture photo", Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
@@ -265,7 +299,11 @@ fun ChatCameraDialog(
     Dialog(
         onDismissRequest = {
             if (!isSending) {
-                if (showRecentsGrid) showRecentsGrid = false else onDismiss()
+                when {
+                    capturedPhotoFile != null -> discardCapturedPhoto()
+                    showRecentsGrid -> showRecentsGrid = false
+                    else -> onDismiss()
+                }
             }
         },
         properties = DialogProperties(
@@ -282,15 +320,19 @@ fun ChatCameraDialog(
         }
 
         BackHandler(enabled = !isSending) {
-            if (showRecentsGrid) showRecentsGrid = false else onDismiss()
+            when {
+                capturedPhotoFile != null -> discardCapturedPhoto()
+                showRecentsGrid -> showRecentsGrid = false
+                else -> onDismiss()
+            }
         }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .pointerInput(showRecentsGrid) {
-                    if (showRecentsGrid) return@pointerInput
+                .pointerInput(showRecentsGrid, capturedPhotoFile) {
+                    if (showRecentsGrid || capturedPhotoFile != null) return@pointerInput
                     var totalDrag = 0f
                     detectVerticalDragGestures(
                         onDragStart = { totalDrag = 0f },
@@ -726,6 +768,121 @@ fun ChatCameraDialog(
                 }
             }
 
+            // WhatsApp-style full-screen capture confirmation preview (Retake / HD / Send)
+            AnimatedVisibility(
+                visible = capturedPhotoFile != null,
+                enter = fadeIn(animationSpec = tween(160)),
+                exit = fadeOut(animationSpec = tween(140)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                val previewFile = capturedPhotoFile
+                val previewBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                ) {
+                    if (previewFile != null) {
+                        AsyncImage(
+                            model = remember(previewFile) {
+                                ImageRequest.Builder(context)
+                                    .data(previewFile)
+                                    .crossfade(false)
+                                    .build()
+                            },
+                            contentDescription = "Captured photo preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    // Top bar: Discard/Retake & HD quality toggle
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter)
+                            .background(Color.Black.copy(alpha = 0.35f))
+                            .statusBarsPadding()
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = { if (!isSending) discardCapturedPhoto() }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Retake photo",
+                                tint = Color.White
+                            )
+                        }
+                        HdBadge(enabled = hdEnabled, onClick = { hdEnabled = !hdEnabled })
+                    }
+
+                    // Bottom confirmation bar: Retake pill (left) + circular green Send button (right)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                            .background(Color.Black.copy(alpha = 0.42f))
+                            .padding(
+                                start = 20.dp,
+                                end = 20.dp,
+                                top = 14.dp,
+                                bottom = maxOf(previewBottomInset + 20.dp, 32.dp)
+                            ),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = Color.White.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(24.dp))
+                                .clickable(enabled = !isSending) { discardCapturedPhoto() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Retake",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xFF00A884),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = !isSending) { confirmCapturedPhoto() }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = "Send photo",
+                                    tint = Color(0xFF0B141A),
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (isSending) {
                 Box(
                     modifier = Modifier
@@ -737,7 +894,11 @@ fun ChatCameraDialog(
                         CircularProgressIndicator(color = Color(0xFF00D49F), strokeWidth = 3.dp)
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Encrypting ${selectedUris.size} photo(s)...",
+                            text = if (selectedUris.size > 1) {
+                                "Encrypting ${selectedUris.size} photo(s)..."
+                            } else {
+                                "Encrypting photo..."
+                            },
                             color = Color.White,
                             fontSize = 14.sp
                         )
