@@ -119,6 +119,10 @@ class VaultCallManager(
     @Volatile private var remoteVideoTrack: VideoTrack? = null
     @Volatile private var videoCapturer: VideoCapturer? = null
     @Volatile private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    @Volatile private var frontCameraName: String? = null
+    @Volatile private var backCameraName: String? = null
+    @Volatile private var currentCameraName: String? = null
+    @Volatile private var isSwitchingCamera: Boolean = false
     @Volatile private var activeCaptureWidth: Int = 1280
     @Volatile private var activeCaptureHeight: Int = 720
     @Volatile private var activeCaptureFps: Int = 30
@@ -154,6 +158,7 @@ class VaultCallManager(
     private var reconnectTimeoutJob: Job? = null
     private var autoDismissJob: Job? = null
     private var cameraRetryJob: Job? = null
+    private var switchCameraTimeoutJob: Job? = null
     @Volatile private var cameraRetryCount: Int = 0
     private var ringbackJob: Job? = null
     private var ringtoneFallbackJob: Job? = null
@@ -176,20 +181,20 @@ class VaultCallManager(
         const val MAX_SIGNAL_CHUNK_CHARS = 1_800
         const val OFFLINE_DETECT_MS = 8_000L
         const val RING_TIMEOUT_MS = 45_000L
-        const val RECONNECT_TIMEOUT_MS = 6_000L
+        const val RECONNECT_TIMEOUT_MS = 15_000L
         const val MAX_OFFER_AGE_MS = 45_000L
         const val END_BANNER_MS = 2_400L
         const val TARGET_VIDEO_WIDTH = 1280
         const val TARGET_VIDEO_HEIGHT = 720
         const val TARGET_VIDEO_FPS = 30
-        const val MIN_VIDEO_BITRATE_BPS = 600_000
-        const val START_VIDEO_BITRATE_KBPS = 1_500
-        const val MAX_VIDEO_BITRATE_BPS = 2_500_000
+        const val MIN_VIDEO_BITRATE_BPS = 150_000
+        const val START_VIDEO_BITRATE_KBPS = 700
+        const val MAX_VIDEO_BITRATE_BPS = 1_500_000
 
         val STUN_SERVERS = listOf(
             "stun:stun.l.google.com:19302",
-            "stun:stun1.l.google.com:19302",
-            "stun:global.stun.twilio.com:3478"
+            "stun:stun.cloudflare.com:3478",
+            "stun:stun1.l.google.com:19302"
         )
     }
 
@@ -469,17 +474,41 @@ class VaultCallManager(
 
     fun switchCamera() {
         val capturer = videoCapturer as? CameraVideoCapturer ?: return
+        if (isSwitchingCamera || _uiState.value.isCameraOff) return
+        val currentlyFront = _uiState.value.isFrontCamera
+        val targetName = if (currentlyFront) backCameraName else frontCameraName
+        if (targetName.isNullOrBlank() || targetName == currentCameraName) return
+        isSwitchingCamera = true
+        switchCameraTimeoutJob?.cancel()
+        switchCameraTimeoutJob = ioScope.launch {
+            delay(3_000L)
+            isSwitchingCamera = false
+        }
         rtcExecutor.execute {
+            runCatching { localRenderer?.clearImage() }
             runCatching {
-                capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                val handler = object : CameraVideoCapturer.CameraSwitchHandler {
                     override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                        switchCameraTimeoutJob?.cancel()
+                        switchCameraTimeoutJob = null
+                        currentCameraName = targetName
+                        isSwitchingCamera = false
                         _uiState.update { it.copy(isFrontCamera = isFrontCamera) }
                         runCatching { localRenderer?.setMirror(isFrontCamera) }
                     }
                     override fun onCameraSwitchError(errorDescription: String?) {
+                        switchCameraTimeoutJob?.cancel()
+                        switchCameraTimeoutJob = null
+                        isSwitchingCamera = false
                         Log.w(TAG, "Camera switch failed: $errorDescription")
                     }
-                })
+                }
+                capturer.switchCamera(handler, targetName)
+            }.onFailure { ex ->
+                switchCameraTimeoutJob?.cancel()
+                switchCameraTimeoutJob = null
+                isSwitchingCamera = false
+                Log.w(TAG, "Camera switch exception: ${ex.message}")
             }
         }
     }
@@ -846,7 +875,7 @@ class VaultCallManager(
                 }
                 if (iceFlushJob?.isActive != true) {
                     iceFlushJob = ioScope.launch {
-                        delay(80L)
+                        delay(25L)
                         flushLocalIceBatch(room, callId)
                     }
                 }
@@ -910,19 +939,19 @@ class VaultCallManager(
             } ?: formats.maxByOrNull { it.width * it.height }
         val w = best?.width ?: TARGET_VIDEO_WIDTH
         val h = best?.height ?: TARGET_VIDEO_HEIGHT
-        val maxFps = ((best?.framerate?.max ?: (TARGET_VIDEO_FPS * 1000)) / 1000).coerceIn(15, 30)
+        val maxFps = ((best?.framerate?.max ?: (TARGET_VIDEO_FPS * 1000)) / 1000).coerceIn(15, TARGET_VIDEO_FPS)
         return Triple(w, h, maxFps)
     }
 
     /**
-     * Locks HD bitrate floor/ceiling and MAINTAIN_RESOLUTION so text stays sharp
-     * instead of collapsing to blurry 240p/360p during brief bandwidth dips.
+     * Uses adaptive BALANCED degradation with a low 150 kbps floor and 1.5 Mbps ceiling so
+     * video stays crisp on good links and smoothly adapts on dips instead of freezing or dropping.
      */
     private fun applyHighQualityVideoParameters(sender: RtpSender?) {
         val s = sender ?: return
         runCatching {
             val params = s.parameters ?: return
-            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+            params.degradationPreference = RtpParameters.DegradationPreference.BALANCED
             params.encodings?.forEach { enc ->
                 enc.minBitrateBps = MIN_VIDEO_BITRATE_BPS
                 enc.maxBitrateBps = MAX_VIDEO_BITRATE_BPS
@@ -934,8 +963,8 @@ class VaultCallManager(
     }
 
     /**
-     * Hints a higher starting video bitrate (1.5 Mbps, max 2.5 Mbps) in the SDP so calls
-     * start crisp from the very first frame instead of ramping slowly from ~300 kbps.
+     * Hints a crisp 700 kbps starting bitrate (max 1.5 Mbps) in the SDP without a high floor
+     * that would flood weaker uplinks or stall ICE keepalives.
      */
     private fun boostVideoSdpBitrate(sdp: String): String {
         val lines = sdp.split("\r\n").toMutableList()
@@ -977,9 +1006,11 @@ class VaultCallManager(
             val f = ensureFactory()
             val egl = ensureEgl()
             val enumerator = Camera2Enumerator(appContext)
-            val deviceName = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
-                ?: enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) }
-                ?: return
+            frontCameraName = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) }
+            backCameraName = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) }
+            val deviceName = frontCameraName ?: backCameraName ?: return
+            currentCameraName = deviceName
+            isSwitchingCamera = false
             val isFront = enumerator.isFrontFacing(deviceName)
             val (capW, capH, capFps) = pickBestHdCaptureFormat(enumerator, deviceName)
             activeCaptureWidth = capW
@@ -1145,7 +1176,7 @@ class VaultCallManager(
                 ts = System.currentTimeMillis()
             )
             runCatching { callbacks.sendCallSignal(room, pkt) }
-            if (chunks.size > 1 && idx < chunks.lastIndex) delay(120L)
+            if (chunks.size > 1 && idx < chunks.lastIndex) delay(40L)
         }
     }
 
@@ -1323,7 +1354,11 @@ class VaultCallManager(
     private fun cleanupNativeResources() {
         cameraRetryJob?.cancel()
         cameraRetryJob = null
+        switchCameraTimeoutJob?.cancel()
+        switchCameraTimeoutJob = null
         cameraRetryCount = 0
+        isSwitchingCamera = false
+        currentCameraName = null
         rtcExecutor.execute {
             runCatching {
                 remoteVideoTrack?.let { t -> remoteRenderer?.let { t.removeSink(it) } }

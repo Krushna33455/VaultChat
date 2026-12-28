@@ -27,38 +27,11 @@ android {
         buildConfigField("boolean", "USE_DEMO_RELAY", "true")
     }
 
-    val releaseStoreFilePath = providers.gradleProperty("RELEASE_STORE_FILE").orNull
-    val releaseStorePassword = providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
-    val releaseKeyAlias = providers.gradleProperty("RELEASE_KEY_ALIAS").orNull
-    val releaseKeyPassword = providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
-    val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
-        !releaseStorePassword.isNullOrBlank() &&
-        !releaseKeyAlias.isNullOrBlank() &&
-        !releaseKeyPassword.isNullOrBlank() &&
-        file(releaseStoreFilePath).exists()
-
-    signingConfigs {
-        if (hasReleaseSigning) {
-            create("release") {
-                storeFile = file(releaseStoreFilePath!!)
-                storePassword = releaseStorePassword
-                keyAlias = releaseKeyAlias
-                keyPassword = releaseKeyPassword
-                enableV1Signing = true
-                enableV2Signing = true
-                enableV3Signing = true
-            }
-        }
-    }
-
     buildTypes {
         release {
             // Disabled for test release build to eliminate R8 stripping/reflection crashes on Android 17
             isMinifyEnabled = false
             isShrinkResources = false
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.getByName("release")
-            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
