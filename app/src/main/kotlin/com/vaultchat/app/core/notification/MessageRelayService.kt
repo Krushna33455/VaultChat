@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.vaultchat.app.MainActivity
@@ -40,6 +41,8 @@ class MessageRelayService : Service() {
     override fun onCreate() {
         super.onCreate()
         NotificationChannels.createAll(this)
+        // Clear any cached legacy notification instance so SystemUI renders the updated icon immediately
+        runCatching { NotificationManagerCompat.from(this).cancel(LEGACY_NOTIFICATION_ID) }
         promoteToForeground()
         acquireBriefWakeLock()
         startRelayAndWatchdog()
@@ -108,7 +111,8 @@ class MessageRelayService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, NotificationChannels.CHANNEL_RELAY_ID)
-            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setSmallIcon(R.drawable.ic_vault_notification_v2)
+            .setColor(ContextCompat.getColor(this, R.color.vault_teal_primary))
             .setContentTitle("VaultChat active")
             .setContentText("Listening for end-to-end encrypted messages")
             .setPriority(NotificationCompat.PRIORITY_MIN)
@@ -138,7 +142,8 @@ class MessageRelayService : Service() {
     }
 
     companion object {
-        private const val NOTIFICATION_ID = 4201
+        private const val LEGACY_NOTIFICATION_ID = 4201
+        private const val NOTIFICATION_ID = 4202
         private const val WATCHDOG_INTERVAL_MS = 30_000L
 
         fun start(context: Context) {

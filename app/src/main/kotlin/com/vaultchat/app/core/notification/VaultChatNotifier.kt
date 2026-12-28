@@ -147,14 +147,14 @@ class VaultChatNotifier(
 
         // Public version hides decrypted content on lock screen for privacy
         val publicNotification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_MESSAGES_ID)
-            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setSmallIcon(R.drawable.ic_vault_notification_v2)
             .setContentTitle("VaultChat")
             .setContentText("New encrypted message")
             .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
             .build()
 
         val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_MESSAGES_ID)
-            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setSmallIcon(R.drawable.ic_vault_notification_v2)
             .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
             .setStyle(messagingStyle)
             .setContentTitle(senderName)
@@ -277,7 +277,7 @@ class VaultChatNotifier(
             context,
             NotificationChannels.CHANNEL_INCOMING_CALLS_ID
         )
-            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setSmallIcon(R.drawable.ic_vault_notification_v2)
             .setContentTitle("VaultChat")
             .setContentText(callLabel)
             .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
@@ -289,7 +289,7 @@ class VaultChatNotifier(
             context,
             NotificationChannels.CHANNEL_INCOMING_CALLS_ID
         )
-            .setSmallIcon(R.drawable.ic_vault_notification)
+            .setSmallIcon(R.drawable.ic_vault_notification_v2)
             .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
             .setContentTitle(displayCaller)
             .setContentText(callLabel)

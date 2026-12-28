@@ -1,12 +1,144 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Centered inside the adaptive icon safe zone for generous margin on circle/squircle/teardrop masks -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.82"
+        android:scaleY="0.82">
+
+    <!-- Soft ambient shadow beneath emblem -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M54,24L30,34.67v16c0,14.8 10.24,28.64 24,32c13.76,-3.36 24,-17.2 24,-32v-16L54,24z" />
+        android:fillColor="#4D000000"
+        android:pathData="M54,28 C55.6,28 57.1,28.4 58.5,29.1 L76.6,37.8 C79.3,39.1 81,41.8 81,44.8 L81,55.5 C81,66.7 71.9,76.3 56.6,81.4 C54.9,82 53.1,82 51.4,81.4 C46.8,79.9 42.7,77.7 39.2,74.9 L30.7,79.8 C28.9,80.8 26.8,79.1 27.4,77.1 L30.2,67.2 C28.1,63.6 27,59.6 27,55.5 L27,44.8 C27,41.8 28.7,39.1 31.4,37.8 L49.5,29.1 C50.9,28.4 52.4,28 54,28 Z" />
+
+    <!-- Main Chat-Shield outer luminous glass body -->
     <path
-        android:fillColor="#FF008069"
-        android:pathData="M54,42c-4.42,0 -8,3.58 -8,8v3h-3v17h22V53h-3v-3C62,45.58 58.42,42 54,42zM58.2,53h-8.4v-3c0,-2.32 1.88,-4.2 4.2,-4.2s4.2,1.88 4.2,4.2V53z" />
+        android:pathData="M54,25.5 C55.6,25.5 57.1,25.9 58.5,26.6 L76.6,35.3 C79.3,36.6 81,39.3 81,42.3 L81,53 C81,64.2 71.9,73.8 56.6,78.9 C54.9,79.5 53.1,79.5 51.4,78.9 C46.8,77.4 42.7,75.2 39.2,72.4 L30.7,77.3 C28.9,78.3 26.8,76.6 27.4,74.6 L30.2,64.7 C28.1,61.1 27,57.1 27,53 L27,42.3 C27,39.3 28.7,36.6 31.4,35.3 L49.5,26.6 C50.9,25.9 52.4,25.5 54,25.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="30"
+                android:startY="25"
+                android:endX="78"
+                android:endY="79">
+                <item android:offset="0" android:color="#FF155C4F" />
+                <item android:offset="0.48" android:color="#FF09312B" />
+                <item android:offset="1" android:color="#FF041A18" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Diagonal glossy specular reflection inside upper half of shield -->
+    <path
+        android:pathData="M54,27.5 C55.3,27.5 56.5,27.8 57.6,28.3 L75.2,36.8 C77.3,37.8 78.7,39.8 78.9,42.1 C64,46.2 44,53.2 29,59.5 L29,42.3 C29,40 30.4,38 32.5,37 L50.4,28.3 C51.5,27.8 52.7,27.5 54,27.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="32"
+                android:startY="27"
+                android:endX="68"
+                android:endY="58">
+                <item android:offset="0" android:color="#30FFFFFF" />
+                <item android:offset="0.55" android:color="#1088FFD6" />
+                <item android:offset="1" android:color="#0088FFD6" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Outer luminous cyber-emerald beveled rim -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="2.3"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round"
+        android:pathData="M54,25.5 C55.6,25.5 57.1,25.9 58.5,26.6 L76.6,35.3 C79.3,36.6 81,39.3 81,42.3 L81,53 C81,64.2 71.9,73.8 56.6,78.9 C54.9,79.5 53.1,79.5 51.4,78.9 C46.8,77.4 42.7,75.2 39.2,72.4 L30.7,77.3 C28.9,78.3 26.8,76.6 27.4,74.6 L30.2,64.7 C28.1,61.1 27,57.1 27,53 L27,42.3 C27,39.3 28.7,36.6 31.4,35.3 L49.5,26.6 C50.9,25.9 52.4,25.5 54,25.5 Z">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="28"
+                android:startY="25"
+                android:endX="80"
+                android:endY="79">
+                <item android:offset="0" android:color="#FFB8FFE9" />
+                <item android:offset="0.38" android:color="#FF25F0A8" />
+                <item android:offset="0.78" android:color="#FF0BB87A" />
+                <item android:offset="1" android:color="#FF5FFFD0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle inner precision ring framing the vault lock -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#385FFFD0"
+        android:strokeWidth="1.0"
+        android:pathData="M54,35.5 A17,17 0 1,1 53.99,35.5 Z" />
+
+    <!-- Subtle cyber arc accent (top-right encrypted pulse) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#CC7FFFD4"
+        android:strokeWidth="1.35"
+        android:strokeLineCap="round"
+        android:pathData="M59.5,36.4 A17,17 0 0,1 70.1,47" />
+
+    <!-- Vault lock shackle -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M48,50 L48,45.8 C48,42.3 50.7,39.6 54,39.6 C57.3,39.6 60,42.3 60,45.8 L60,50">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="48"
+                android:startY="39"
+                android:endX="60"
+                android:endY="51">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="0.65" android:color="#FFC2FFEB" />
+                <item android:offset="1" android:color="#FF2CECA4" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Vault lock body -->
+    <path
+        android:pathData="M46.4,49.5 L61.6,49.5 C63.5,49.5 65,51 65,52.9 L65,62.3 C65,64.2 63.5,65.7 61.6,65.7 L46.4,65.7 C44.5,65.7 43,64.2 43,62.3 L43,52.9 C43,51 44.5,49.5 46.4,49.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="44"
+                android:startY="49"
+                android:endX="64"
+                android:endY="66">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="0.58" android:color="#FFD6FFF1" />
+                <item android:offset="1" android:color="#FF34ECA8" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Precision keyhole cutout -->
+    <path
+        android:fillColor="#FF06201D"
+        android:pathData="M54,54.2 C52.4,54.2 51.1,55.5 51.1,57.1 C51.1,58.2 51.7,59.1 52.6,59.6 L52.1,62.3 C52,62.8 52.4,63.2 52.9,63.2 L55.1,63.2 C55.6,63.2 56,62.8 55.9,62.3 L55.4,59.6 C56.3,59.1 56.9,58.2 56.9,57.1 C56.9,55.5 55.6,54.2 54,54.2 Z" />
+
+    <!-- Tiny glowing emerald core dot inside keyhole -->
+    <path
+        android:fillColor="#FF34F5B4"
+        android:pathData="M54,57.1 m-1.15,0 a1.15,1.15 0 1,0 2.3,0 a1.15,1.15 0 1,0 -2.3,0" />
+
+    <!-- Top-right subtle encrypted sparkle dot -->
+    <path
+        android:fillColor="#FFD8FFF2"
+        android:pathData="M73.5,41.5 m-1.4,0 a1.4,1.4 0 1,0 2.8,0 a1.4,1.4 0 1,0 -2.8,0" />
+    </group>
 </vector>
