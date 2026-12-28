@@ -8,14 +8,15 @@ plugins {
 
 android {
     namespace = "com.vaultchat.app"
-    compileSdk = 35
+    compileSdk = 37
+    javaClass.getMethod("setCompileSdkMinor", Int::class.javaObjectType).invoke(this, 1)
 
     defaultConfig {
         applicationId = "com.vaultchat.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        targetSdk = 37
+        versionCode = 10000001
+        versionName = "1.00.00.001"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -71,9 +72,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
+
 
     buildFeatures {
         compose = true
@@ -140,4 +139,10 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }
