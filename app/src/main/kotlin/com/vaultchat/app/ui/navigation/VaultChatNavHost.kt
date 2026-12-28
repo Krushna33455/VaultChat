@@ -37,6 +37,7 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vaultchat.app.core.call.CallPhase
 import com.vaultchat.app.core.call.CallUiState
 import com.vaultchat.app.core.notification.VaultChatNotifier
 import com.vaultchat.app.di.AppContainer
@@ -77,6 +78,8 @@ fun VaultChatNavHost(
     container: AppContainer,
     initialChatId: String? = null,
     incomingInviteLink: String? = null,
+    autoAcceptCallToken: Int = 0,
+    onCallLockScreenChanged: (Boolean) -> Unit = {},
     onInviteLinkConsumed: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
@@ -94,6 +97,30 @@ fun VaultChatNavHost(
         } else {
             callManager?.declineIncomingCall()
         }
+    }
+    val triggerAcceptCall: () -> Unit = {
+        pendingAcceptVideo = callState.isVideo
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (pendingAcceptVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.CAMERA)
+            }
+        }
+        if (needed.isEmpty()) {
+            callManager?.acceptIncomingCall()
+        } else {
+            acceptCallPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+    LaunchedEffect(autoAcceptCallToken) {
+        if (autoAcceptCallToken > 0 && callState.phase == CallPhase.INCOMING_RINGING) {
+            triggerAcceptCall()
+        }
+    }
+    LaunchedEffect(callState.isActiveOrRinging) {
+        onCallLockScreenChanged(callState.isActiveOrRinging)
     }
     val slideProgress = remember { Animatable(0f) }
     var activeChatId by remember { mutableStateOf<String?>(null) }
@@ -273,22 +300,7 @@ fun VaultChatNavHost(
                 CallScreen(
                     state = callState,
                     callManager = callManager,
-                    onAccept = {
-                        pendingAcceptVideo = callState.isVideo
-                        val needed = buildList {
-                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                                add(Manifest.permission.RECORD_AUDIO)
-                            }
-                            if (pendingAcceptVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                                add(Manifest.permission.CAMERA)
-                            }
-                        }
-                        if (needed.isEmpty()) {
-                            callManager.acceptIncomingCall()
-                        } else {
-                            acceptCallPermissionLauncher.launch(needed.toTypedArray())
-                        }
-                    },
+                    onAccept = triggerAcceptCall,
                     onDecline = { callManager.declineIncomingCall() },
                     onEnd = { callManager.endCall() },
                     onToggleMute = { callManager.toggleMute() },

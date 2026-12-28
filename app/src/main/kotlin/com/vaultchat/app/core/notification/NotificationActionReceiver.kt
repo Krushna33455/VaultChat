@@ -36,6 +36,10 @@ class NotificationActionReceiver : BroadcastReceiver() {
                             app.container.notifier.cancelChatNotification(chatId)
                         }
                     }
+                    VaultChatNotifier.ACTION_DECLINE_CALL -> {
+                        app.container.chatRepository.callManager?.declineIncomingCall()
+                        app.container.notifier.cancelCallNotification()
+                    }
                 }
             } finally {
                 pendingResult.finish()

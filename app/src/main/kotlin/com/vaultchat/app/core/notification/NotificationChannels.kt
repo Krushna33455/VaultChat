@@ -15,6 +15,7 @@ import com.vaultchat.app.R
 object NotificationChannels {
     const val CHANNEL_MESSAGES_ID = "vaultchat_messages"
     const val CHANNEL_CALLS_ID = "vaultchat_calls"
+    const val CHANNEL_INCOMING_CALLS_ID = "vaultchat_incoming_calls_v2"
     const val CHANNEL_SECURITY_ID = "vaultchat_security"
     const val CHANNEL_RELAY_ID = "vaultchat_relay"
 
@@ -91,8 +92,25 @@ object NotificationChannels {
                 setShowBadge(false)
             }
 
+            val incomingCallsChannel = NotificationChannel(
+                CHANNEL_INCOMING_CALLS_ID,
+                "Incoming Calls",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Heads-up popup and full-screen alerts for incoming encrypted voice and video calls."
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 600L, 500L, 600L)
+                enableLights(true)
+                lightColor = 0xFF25D366.toInt()
+                // VaultCallManager plays the looping ringtone respecting ring/vibrate/silent & Volume Down
+                setSound(null, null)
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                setShowBadge(false)
+            }
+
             manager.createNotificationChannel(messageChannel)
             manager.createNotificationChannel(callsChannel)
+            manager.createNotificationChannel(incomingCallsChannel)
             manager.createNotificationChannel(securityChannel)
             manager.createNotificationChannel(relayChannel)
         }

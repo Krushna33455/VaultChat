@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
@@ -61,6 +62,9 @@ class VaultChatNotifier(
         const val EXTRA_REPLY_KEY = "extra_reply_text"
         const val ACTION_MARK_READ = "com.vaultchat.app.ACTION_MARK_READ"
         const val ACTION_QUICK_REPLY = "com.vaultchat.app.ACTION_QUICK_REPLY"
+        const val ACTION_OPEN_CALL = "com.vaultchat.app.ACTION_OPEN_CALL"
+        const val ACTION_ANSWER_CALL = "com.vaultchat.app.ACTION_ANSWER_CALL"
+        const val ACTION_DECLINE_CALL = "com.vaultchat.app.ACTION_DECLINE_CALL"
         private const val CALL_NOTIFICATION_ID = 900100
 
         /** Updated by MainActivity and VaultChatNavHost so open chats vibrate mildly with no notification. */
@@ -202,8 +206,15 @@ class VaultChatNotifier(
         }
         if (!hasPostPermission) return
 
+        val displayCaller = callerName.ifBlank { "VaultChat user" }
+        val callLabel = if (isVideo) "Incoming encrypted video call" else "Incoming encrypted voice call"
+        val activityFlags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+
         val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = ACTION_OPEN_CALL
+            flags = activityFlags
             putExtra(EXTRA_CHAT_ID, chatId)
         }
         val openPendingIntent = PendingIntent.getActivity(
@@ -213,20 +224,77 @@ class VaultChatNotifier(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val publicNotification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_CALLS_ID)
+        val fullScreenIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_CALL
+            flags = activityFlags
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val fullScreenPendingIntent = PendingIntent.getActivity(
+            context,
+            CALL_NOTIFICATION_ID + 1,
+            fullScreenIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val answerIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_ANSWER_CALL
+            flags = activityFlags
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val answerPendingIntent = PendingIntent.getActivity(
+            context,
+            CALL_NOTIFICATION_ID + 2,
+            answerIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val declineIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = ACTION_DECLINE_CALL
+            putExtra(EXTRA_CHAT_ID, chatId)
+        }
+        val declinePendingIntent = PendingIntent.getBroadcast(
+            context,
+            CALL_NOTIFICATION_ID + 3,
+            declineIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val callerPerson = Person.Builder()
+            .setName(displayCaller)
+            .setImportant(true)
+            .build()
+
+        val callStyle = NotificationCompat.CallStyle.forIncomingCall(
+            callerPerson,
+            declinePendingIntent,
+            answerPendingIntent
+        )
+            .setIsVideo(isVideo)
+            .setAnswerButtonColorHint(0xFF00A884.toInt())
+            .setDeclineButtonColorHint(0xFFE53935.toInt())
+
+        val publicNotification = NotificationCompat.Builder(
+            context,
+            NotificationChannels.CHANNEL_INCOMING_CALLS_ID
+        )
             .setSmallIcon(R.drawable.ic_vault_notification)
             .setContentTitle("VaultChat")
-            .setContentText(if (isVideo) "Incoming encrypted video call" else "Incoming encrypted voice call")
+            .setContentText(callLabel)
             .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
             .build()
 
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
         val isSilent = am?.ringerMode == android.media.AudioManager.RINGER_MODE_SILENT
-        val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_CALLS_ID)
+        val notification = NotificationCompat.Builder(
+            context,
+            NotificationChannels.CHANNEL_INCOMING_CALLS_ID
+        )
             .setSmallIcon(R.drawable.ic_vault_notification)
             .setColor(ContextCompat.getColor(context, R.color.vault_teal_primary))
-            .setContentTitle(callerName)
-            .setContentText(if (isVideo) "Incoming encrypted video call" else "Incoming encrypted voice call")
+            .setContentTitle(displayCaller)
+            .setContentText(callLabel)
+            .setStyle(callStyle)
+            .addPerson(callerPerson)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -234,11 +302,16 @@ class VaultChatNotifier(
             .setSilent(isSilent)
             .setOngoing(true)
             .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setTimeoutAfter(45_000L)
             .setContentIntent(openPendingIntent)
+            .setFullScreenIntent(fullScreenPendingIntent, true)
             .build()
 
         runCatching {
             NotificationManagerCompat.from(context).notify(CALL_NOTIFICATION_ID, notification)
+        }.onFailure { err ->
+            Log.w("VaultChatNotifier", "Failed to post incoming call HUN: ${err.message}")
         }
     }
 

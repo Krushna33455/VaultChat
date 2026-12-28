@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -117,6 +118,7 @@
             <intent-filter>
                 <action android:name="com.vaultchat.app.ACTION_MARK_READ" />
                 <action android:name="com.vaultchat.app.ACTION_QUICK_REPLY" />
+                <action android:name="com.vaultchat.app.ACTION_DECLINE_CALL" />
             </intent-filter>
         </receiver>
 
